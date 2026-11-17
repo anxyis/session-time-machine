@@ -19,12 +19,12 @@ python3 $S hermes --chunks <ID> 8             # map a big session into 8 bounded
 python3 $S hermes --jsonl <ID> | head -40     # lossless, content=null where lost
 python3 $S hermes --md <ID>                   # full, for read_file(offset=N)
 ```
-Tests: `python3 scripts/test_sessions.py` → **321 checks** (live: 314 pass) · **318/318**
+Tests: `python3 scripts/test_sessions.py` → **335 checks** (live: 329 pass) · **332/332**
 (fixture corpus, `tests/run_fixtures.sh`, what CI runs). Re-run after any harness change.
-The 7 live failures are **environment gaps, not reader bugs**: five omp assertions on a box
-whose only omp sessions carry no tool calls, one agy usage-ratio assertion, and one search
-that misses because the local FTS index predates the session. Each reproduces identically on
-the pre-change script.
+The 6 live failures are **environment gaps, not reader bugs**: five omp assertions on a box
+whose only omp sessions carry no tool calls, and one agy usage-ratio assertion. Each
+reproduces identically on the pre-change script. (The seventh — an indexed-search miss on a
+session newer than the index — was a real bug and is fixed: see *The search index*.)
 
 ## Normalized row (one shape for every harness)
 ```
@@ -62,8 +62,25 @@ The rules that keep it honest, each one added because a test caught the opposite
 - **It is tied to the corpus it was built from.** The harness data roots are fingerprinted into the index; if they change (a fixture directory, a different db), the index does not describe what you are searching, so it is not used.
 - **The rebuild is incremental.** Each row carries a fingerprint; only changed rows are re-indexed. A second run over an unchanged corpus re-indexes almost nothing. Agy sessions are the exception — their transcripts are live-appended, so their rows do change.
 - **FTS5 tokenizes, the scan does substring matching.** So the FTS5 match is only a *candidate* set; the authoritative substring check runs inside the index. The index can make a search faster, never change what it finds.
+- **Freshness is checked on every search, not just at build time.** "complete" only ever meant "covered the whole corpus *when it was built*". The build stores a cheap watermark (`meta.stamp`: store maxima + a timestamp). A search compares it back: Hermes/OpenCode append-only rowid ranges find appended messages, and a small registry/mtime scan finds in-place edits and file-based harnesses. Those sessions are re-read from source and their index rows are **ignored** — a rewrite or deletion since the build must not survive as a hit. More than 50 changed sessions (or an unreadable one) falls back to the full scan: a delta that big is not a delta.
+- **An empty FTS result is not "no matches".** It triggers the authoritative scan whenever the stamp is missing (index from an older version), a probe failed, a changed session could not be re-read, or the build skipped a session as too large. That last case mattered: a query for text written after the last reindex used to print "no matches" instantly — the early `return` fired before the scan could run. `--index-status` now reports *NO WATERMARK*, *STALE — N sessions changed / M too large to index*, *INCOMPLETE*, or *complete and up to date*.
 
-`STM_NO_INDEX=1` forces the linear scan, which is what you want when you want the old behaviour or when the index is stale.
+`STM_NO_INDEX=1` forces the linear scan, which is also what you want if you distrust the index.
+
+### One vocabulary for counts
+
+`rows`, `messages` and *window rows* are different granularities of the same session — they
+must never share one label:
+
+| Where | What the number means |
+|---|---|
+| `--peek` / `--json` `counts` / fidelity | **rows in the whole session** (every tool call, tool output and reasoning line is its own row) |
+| `## TRANSCRIPT` / `## TAIL` / `## PREVIEW` header | **rows in this view** — a window when `N` was given; the header tally is recomputed on the printed window, so it cannot say "2 rows" beside a session-wide dict |
+| `--chunks` map column | **messages** for Hermes/OpenCode (the chunk unit), **rows** for file-based harnesses that can only plan over rows |
+| `## CHUNK` / `## TAIL` detail | rows in that slice |
+
+`counts()` uses the key `rows`, never `msgs`. `stm ls` still prints `msgs:` because that one
+really is the harness's raw `message_count` column.
 
 ## Inspecting without reading (`--summary`, `--diff`)
 `--summary ID` prints the shape of a session: row count, content and reasoning size, a role/kind breakdown with percentages, the tool-usage histogram, the fidelity verdict, and the opening prompt plus the closing answer. It is computed from row metadata, so it never puts the transcript in your context. On the 2,898-row sample session the summary is ~1.5 KB against a 2.8M-char transcript.
@@ -94,7 +111,7 @@ parsing, no content materialized:
 
 ```
 ## CHUNKS ses_fd1808… | harness=opencode | 8 chunk(s) | 587 messages | 34.2 MB raw
-    #  msgs          from -> to                           raw  read it with
+    #  messages      from -> to                           raw  read it with
     1  0-94          08-23 17:31 IST -> 08-23 20:03 IST   4.6 MB  stm opencode --chunk ses_… 1/8
     ...
     8  518-586       08-24 18:39 IST -> 08-26 00:36 IST   4.0 MB  stm opencode --chunk ses_… 8/8
@@ -283,6 +300,8 @@ a 2.8M-char dump into an agent's context is what killed the 2026-10-21 session.
 - **An optimization is only as good as its worst page.** `--tail` first walked backwards with `fetchall()` on a 64-message page. Peak memory stayed at 118 MB for `--tail 40` because one page could be most of the session's bytes — the *rows* were bounded, the *page* was not. The fix was a cursor plus a 4–16 message page and stopping the *parse* (not just the append) once N rows exist. Measure the verb you claim to have fixed, at the N values people use; a 5-row test hid this.
 - **Three copies of a format loop is how half a fix ships.** The v1-vs-v2 tool-part difference (`tool`/`state.output` vs `name`/`state.content`) was fixed in the full loader and missed in the preview path, twice, because each path had its own copy of the expansion loop. Part expansion (`_oc_part_rows`), hermes row shaping (`_hermes_msg_rows`) and the counts tally (`_count_add`) now live in exactly one place; `_opencode_load`/`_hermes_rows` are thin list wrappers over the same generators the windowed readers use. When adding a windowed read, reuse the expander — do not write "basically the same" code.
 - **Iterating a `set` makes output non-deterministic.** `KINDS` is a `set`, and `{k: 0 for k in KINDS}` gave `fidelity.by_kind` a different key ORDER on every process (Python randomizes string hashes). Two identical `--json` runs were not byte-comparable, which breaks diffing and golden tests. Any dict built from a set that reaches output must be `sorted()` first. It surfaced only because a golden-diff harness ran the same command twice.
+- **"No results from the cache" is not "no results".** `_do_indexed_search` used to `print("no matches")` and `return` whenever FTS returned zero candidates — before the authoritative scan ran. A session written after the last reindex was invisible to search, silently, while `--index-status` still printed "complete" because that fingerprint was only checked at build time. The symptom looked like a tokenizer bug or an MCP pass-through bug; it was an early `return`. Any cache that can lag its source needs (a) a watermark checked at READ time and (b) an empty-result path that defers to the source. Reindexing masks the bug for a day; it does not fix it.
+- **Same-looking numbers at different granularities are a labeling bug, even when every number is right.** `--peek` counted normalized rows, `--chunks` counted source messages, and a windowed `--transcript 3` printed a session-wide dict beside "3 rows" — three honest counts, one confusing vocabulary. Worse, the window header's dict was computed *before* the slice. Fix both: name the unit (`rows` / `messages` / *rows in this view*) and recompute counts on the rows actually printed. A count is not self-describing; the label is part of the contract.
 - **Docs drift faster than the code, and the drift is always in the same direction: numbers too low, flags invented.** A 2026-10-23 audit found README advertising a `--raw` flag that never existed (the real one is `--no-redact`, stated 7 lines later), claiming `pathlib` where the code uses `os.path` 94x, showing `--since 7d` when the arg is `type=int`, test counts ~2.5x stale, and SKILL.md listing 6 harnesses with omp/pi missing plus none of the human verbs. Sweep before any release with: `grep -nE '\b(91|98|109|116)\b|--raw|pathlib|all five' README.md skills/*/SKILL.md`, and check every advertised flag exists — `for f in --path --harnesses …; do grep -q "\"$f\"" scripts/sessions.py || echo "MISSING $f"; done`. Re-run both suites and take the counts from the actual output, never from the last time you looked.
 
 ## Testing
@@ -293,7 +312,7 @@ a 2.8M-char dump into an agent's context is what killed the 2026-10-21 session.
 - `--search TERM` (term derived from the session's own first user message) returns that session.
 - Hermes: the `compacted`/`active` flags are surfaced per row, and the peek/fidelity report shows the live / compacted-away / retained split. A long session is typically ~10% live, ~65% compacted-away, ~25% retained — so a transcript presented without this split overstates what the model actually had in context.
 - Codex: no `world_state`/`turn_context` leak by default; `--include-lifecycle` surfaces them; tool envelope present; list timestamps are dates, not raw keys.
-| Agy: `fidelity.complete:true` via `transcript_full.jsonl`; model recovered from `gen_metadata` (field 1→19 `model_id`) when `settings.json` omits it; `session.usage` token fields decode to sane per-generation values (`output << input`, e.g. 31.6M uncached-input / 271M cache-read for a 4444-step session); `--search` returns the session from the plaintext transcript; `counts()` buckets sum exactly to `msgs` (no double-counting of `reasoning`/`tool_output` into `a_ok`; developer rows get a `d:` bucket).
+| Agy: `fidelity.complete:true` via `transcript_full.jsonl`; model recovered from `gen_metadata` (field 1→19 `model_id`) when `settings.json` omits it; `session.usage` token fields decode to sane per-generation values (`output << input`, e.g. 31.6M uncached-input / 271M cache-read for a 4444-step session); `--search` returns the session from the plaintext transcript; `counts()` buckets sum exactly to `rows` (no double-counting of `reasoning`/`tool_output` into `a_ok`; developer rows get a `d:` bucket).
 | Omp/Pi: the session jsonl is event-sourced — every line is an event with `id`/`parentId`. `message` events carry `role=user|assistant|toolResult`; content parts are `text`/`thinking`/`toolCall`/`image`. A tool result is a **separate `role=toolResult` message** carrying the same `toolCallId` as the call, so calls and results pair exactly (`tool_call` count == `tool_output` count, verified 188/188 on the live session). `custom`/`custom_message` events (tool_execution_start, async-result, …) become lifecycle/developer rows. `model_change` → model; `model_usage` → session-level usage (input/output/cacheRead/cacheWrite/cost), never summed into rows. The `session` header carries the authoritative start time — the `title` event's `updatedAt` is the *rename* time, so the title is stamped with the session start. A tool call with no result is reported in `fidelity.unrecovered`.
 - Bounded reads: the tail window equals the last rows of a full load; the streamed peek
   tally equals `counts()`/`fidelity_report()`; chunk plans are consecutive, non-empty, and

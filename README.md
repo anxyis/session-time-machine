@@ -11,8 +11,8 @@
   <img src="https://img.shields.io/badge/deps-none-5865F2" alt="No dependencies" />
   <a href="#problem"><img src="https://img.shields.io/badge/harnesses-7-ff69b4" alt="7 harnesses" /></a>
   <a href="https://github.com/anxyis/session-time-machine/actions/workflows/test.yml"><img src="https://github.com/anxyis/session-time-machine/actions/workflows/test.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="#development"><img src="https://img.shields.io/badge/fixture%20suite-318%2F318-4CAF50" alt="318/318 fixture tests" /></a>
-  <a href="#development"><img src="https://img.shields.io/badge/live%20suite-321%20checks-4CAF50" alt="321 live checks" /></a>
+  <a href="#development"><img src="https://img.shields.io/badge/fixture%20suite-332%2F332-4CAF50" alt="332/332 fixture tests" /></a>
+  <a href="#development"><img src="https://img.shields.io/badge/live%20suite-335%20checks-4CAF50" alt="335 live checks" /></a>
 </p>
 
 <br/>
@@ -213,8 +213,9 @@ load entirely:
 
 `--tail N` is a promise about *which* rows: the last N. The character budget now clips an
 oversized row instead of trimming the row set, so a 3 MB tool output cannot turn "last 5
-rows" into something else. Its legend counts the rows it printed and stderr says so;
-`--peek` has session-wide counts.
+rows" into something else. Its legend says **rows in this view** and counts exactly what it printed;
+`--peek` has session-wide counts. `msgs` is not a synonym for `rows` here: a
+row is one normalized content unit, while a *message* is the chunk unit.
 
 A **chunk** is a contiguous *message* range — never a split message — with boundaries
 balanced by raw bytes, so chunks cost about the same even when a few huge tool outputs
@@ -223,7 +224,7 @@ dominate the file. Planning reads only `length()` in SQL: no JSON, no content.
 ```bash
 stm chunks ses_fd1808fe2ffe5I6Hr61QvJrZ6Z 8
 ## CHUNKS ses_fd1808… | harness=opencode | 8 chunk(s) | 587 messages | 34.2 MB raw
-    #  msgs          from -> to                           raw  read it with
+    #  messages      from -> to                           raw  read it with
     1  0-94          08-23 17:31 IST -> 08-23 20:03 IST   4.6 MB  stm opencode --chunk ses_… 1/8
     ...
     8  518-586       08-24 18:39 IST -> 08-26 00:36 IST   4.0 MB  stm opencode --chunk ses_… 8/8
@@ -334,7 +335,15 @@ python3 scripts/sessions.py all --index-status
 It lives in your cache dir, stores only *redacted* text, and rebuilds incrementally. Delete it
 whenever — search falls back to the linear scan. `STM_NO_INDEX=1` forces the scan, and an
 incomplete index (built under `--index-limit`) is never used, because a partial index would
-silently lose results. The rules that keep it honest are in
+silently lose results.
+
+**A stale index cannot turn a match into "no matches".** The build records a watermark of how
+far each session store had been written. On every search, rows added since then are found by a
+rowid range, and those sessions are re-read from source while their stale index rows are
+ignored. An index with no watermark (built by an older version), or one holding a session too
+large to index, is not trusted for an empty result: the linear scan decides instead.
+`--index-status` now says *up to date*, *STALE — N sessions changed*, *NO WATERMARK*, or
+*INCOMPLETE*, instead of just "complete". The full set of rules is in
 [`SKILL.md`](skills/session-time-machine/SKILL.md).
 
 <br/>
@@ -612,7 +621,7 @@ python3 skills/session-time-machine/scripts/test_sessions.py
 bash tests/run_fixtures.sh
 ```
 
-**fixture suite** (318 checks) runs against a small synthetic corpus in
+**fixture suite** (332 checks) runs against a small synthetic corpus in
 [`tests/fixtures/`](tests/fixtures) — one hand-written session per harness, built to the real
 schema. No mocks, no personal transcripts, no secrets, no harness installs.
 The opencode fixture carries **both** schemas in one file — the legacy
@@ -629,7 +638,7 @@ the harness version recorded in `VERSIONS.json`. Those test the format
 itself, not someone's idea of it. CI scans them for leaks on every push
 (verified against a planted one).
 
-**live suite** (321 checks) does the same assertions against your actual
+**live suite** (335 checks) does the same assertions against your actual
 sessions — it discovers a real session per harness at runtime, and checks the
 sanitized captures. Stronger, but only works on a machine where those
 harnesses are installed.
@@ -656,7 +665,7 @@ misfiled as the model talking to itself, which is exactly what happened before I
 | [`install.sh`](install.sh) | the installer — 23 agents, [`--list` / `--agent` / `--project` / `--cli` / `--dry-run` / `--uninstall`](#install) |
 | [`skills/session-time-machine/SKILL.md`](skills/session-time-machine/SKILL.md) | **the agent-facing reference**: row shape, per-harness notes, fidelity contract, gotchas |
 | [`skills/session-time-machine/scripts/sessions.py`](skills/session-time-machine/scripts/sessions.py) | the whole tool — one stdlib-only file, both the [`stm` CLI](#verbs) and the flag form |
-| [`skills/session-time-machine/scripts/test_sessions.py`](skills/session-time-machine/scripts/test_sessions.py) | the [live suite](#development) (321 checks) |
+| [`skills/session-time-machine/scripts/test_sessions.py`](skills/session-time-machine/scripts/test_sessions.py) | the [live suite](#development) (335 checks) |
 | [`skills/session-time-machine/references/message-fidelity.md`](skills/session-time-machine/references/message-fidelity.md) | depth on the row-tag taxonomy and what `complete` means |
 | [`tests/run_fixtures.sh`](tests/run_fixtures.sh) | the fixture runner — points the [env overrides](#roots) at the corpus |
 | [`tests/fixtures/`](tests/fixtures) | one synthetic session per harness, built to the real schema |

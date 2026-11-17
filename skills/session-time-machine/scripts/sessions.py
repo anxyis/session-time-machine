@@ -523,18 +523,24 @@ def _notice(msg):
     print(msg, file=sys.stderr)
 
 def _legend(sid, harness, n, c, label):
+    """One vocabulary for every view: rows are NORMALIZED rows.
+
+    TRANSCRIPT/TAIL pass the counts for the rows they actually print (a
+    window when N was given), so the header can never say "3 rows" and then
+    show a dict counted over the whole session.
+    """
     taglegend = ("[ok] content | [tool-call-step] tools | [tool-output] result | [empty] lost | "
                  "[thinking] CoT | [lifecycle] internal | [error] fault")
-    print(f"## {label} {sid} | harness={harness} | {n} rows | {c} | {taglegend}")
+    print(f"## {label} {sid} | harness={harness} | {n} rows in this view | {c} | {taglegend}")
 
 def _empty_counts():
-    return {"msgs": 0, "u": 0, "a_ok": 0, "a_tool": 0, "a_lost": 0, "tool": 0,
+    return {"rows": 0, "u": 0, "a_ok": 0, "a_tool": 0, "a_lost": 0, "tool": 0,
             "d": 0, "reasoning": 0, "empty": 0, "lifecycle": 0, "error": 0, "words": 0}
 
 
 def _count_add(c, r):
     """Tally ONE row into a counts dict (see counts())."""
-    c["msgs"] += 1
+    c["rows"] += 1
     c["words"] += len(r["content"] or "")
     if r["role"] == "user": c["u"] += 1
     elif r["role"] == "developer": c["d"] += 1
@@ -623,6 +629,7 @@ class _StreamStats:
 
 def print_transcript(rows, sid, harness, c, n=None, clipn=None):
     rows = rows if n is None else rows[:n]
+    c = counts(rows)       # the window, not the session the window came from
     _legend(sid, harness, len(rows), c, "TRANSCRIPT")
     if _FENCE:
         print(safety_fence_header("replayed session transcript"))
@@ -634,6 +641,7 @@ def print_transcript(rows, sid, harness, c, n=None, clipn=None):
 
 def print_tail(rows, sid, harness, c, n=5, clipn=None):
     rows = list(reversed(rows[-n:])) if n else list(reversed(rows))
+    c = counts(rows)       # the window, not the session the window came from
     _legend(sid, harness, len(rows), c, "TAIL")
     if _FENCE:
         print(safety_fence_header("replayed session tail"))
@@ -645,6 +653,7 @@ def print_tail(rows, sid, harness, c, n=5, clipn=None):
 
 def print_preview(rows, sid, harness, c, n=5, clipn=1200):
     rows = rows[:n]
+    c = counts(rows)       # the window, not the session the window came from
     print(f"## PREVIEW {sid} | {harness} | {c}")
     if _FENCE:
         print(safety_fence_header("replayed session preview"))
@@ -3156,7 +3165,7 @@ def _peek(tool, sid):
         if info.get(k): print(f"{k:12}: {info[k]}")
     if acc.n:
         print(f"range:        {acc.first_ts} -> {acc.last_ts}")
-    print(f"msgs:         {c['msgs']}  (u:{c['u']} a-ok:{c['a_ok']} a-tool:{c['a_tool']} "
+    print(f"rows:         {c['rows']}  (u:{c['u']} a-ok:{c['a_ok']} a-tool:{c['a_tool']} "
           f"tool-out:{c['tool']} reasoning:{c['reasoning']} d:{c['d']} empty:{c['empty']} "
           f"lifecycle:{c['lifecycle']} errors:{c['error']} lost:{c['a_lost']})")
     print(f"content chars: ~{c['words']}")
@@ -3416,7 +3425,7 @@ def _print_chunk_map(tool, sid, plan, total, unit, n):
     asked = f"{len(plan)} chunk(s)" + (f" of {n} asked" if n and n != len(plan) else "")
     print(f"## CHUNKS {sid} | harness={tool} | {asked} | {items} {unit} | "
           f"{_human_mb(total)} raw")
-    print(f"    #  {'msgs':<13} {'from -> to':<31} {'raw':>8}  read it with")
+    print(f"    #  {unit:<13} {'from -> to':<31} {'raw':>8}  read it with")
     for p in plan:
         rng = f"{p['off']}-{p['off'] + p['cnt'] - 1}"
         when = f"{ist(p['start'])} -> {ist(p['end'])}" if p["start"] else "-"
@@ -4228,6 +4237,10 @@ def _index_rebuild(a, force=False, quiet=False):
 
     force=True throws the index away and starts over.
     """
+    # Taken BEFORE any source is read: anything written while this build
+    # runs is then caught by the freshness check instead of being silently
+    # assumed indexed. Stored in meta and compared on every search.
+    stamp = _corpus_stamp()
     con = _index_connect(create=True)
     try:
         if force:
@@ -4245,6 +4258,7 @@ def _index_rebuild(a, force=False, quiet=False):
         n_removed = 0
         n_sess = 0
         n_skipped = 0
+        skipped_sessions = []
         seen_sessions = set()
         for harness in ("hermes", "opencode", "cline", "codex", "agy", "omp", "pi"):
             sids = _all_session_ids(harness)
@@ -4257,6 +4271,7 @@ def _index_rebuild(a, force=False, quiet=False):
                     # too big to index; counting it keeps the index honest
                     # instead of silently omitting the session.
                     n_skipped += 1
+                    skipped_sessions.append([harness, sid])
                     continue
                 except Exception:
                     continue
@@ -4332,6 +4347,12 @@ def _index_rebuild(a, force=False, quiet=False):
                     (complete,))
         con.execute("insert or replace into meta values ('corpus', ?)",
                     (_corpus_fingerprint(),))
+        con.execute("insert or replace into meta values ('stamp', ?)",
+                    (json.dumps(stamp),))
+        # A session too large to index has NO rows here. Remember it: an
+        # empty FTS result cannot be trusted while that session exists.
+        con.execute("insert or replace into meta values ('skipped', ?)",
+                    (json.dumps(skipped_sessions),))
         con.commit()
         total = con.execute("select count(*) from rows_fts").fetchone()[0]
         if not quiet:
@@ -4391,16 +4412,28 @@ def _index_status():
         lims = f", limit {lim}/harness" if lim else ""
         comp = con.execute("select v from meta where k='complete'").fetchone()
         corp = con.execute("select v from meta where k='corpus'").fetchone()
-        if not (comp and comp[0] == "1"):
-            state = "INCOMPLETE -- searches use the linear scan"
-        elif not corp or corp[0] != _corpus_fingerprint():
-            state = "built from a DIFFERENT corpus -- searches use the linear scan"
-        else:
-            state = "complete"
-        print(f"index: {n:,} rows, {size / 1e6:.1f} MB{age}{lims} -> {path_short(path)}")
-        print(f"        {state}")
     finally:
         con.close()
+    # "complete" only ever meant "covers the whole corpus at build time".
+    # Whether the corpus has moved on since then is a separate question, and
+    # printing "complete" without answering it is what made a 66-hour-old
+    # index look trustworthy.
+    changed, skipped_meta, known = _index_freshness()
+    if not (comp and comp[0] == "1"):
+        state = "INCOMPLETE -- searches use the linear scan"
+    elif not corp or corp[0] != _corpus_fingerprint():
+        state = "built from a DIFFERENT corpus -- searches use the linear scan"
+    elif not known:
+        state = ("built for this corpus; NO WATERMARK -- empty search results "
+                 "are re-checked against the source (`stm --reindex` to stamp it)")
+    elif changed or skipped_meta:
+        state = (f"STALE -- {len(changed):,} session(s) changed since the build"
+                 + (f", {len(skipped_meta):,} too large to index" if skipped_meta else "")
+                 + "; searches re-read those from source (`stm --reindex` to catch up)")
+    else:
+        state = "complete and up to date with the source"
+    print(f"index: {n:,} rows, {size / 1e6:.1f} MB{age}{lims} -> {path_short(path)}")
+    print(f"        {state}")
 
 
 # ---------------------------------------------------------------- indexing
@@ -4530,12 +4563,192 @@ def _index_usable():
         return False
 
 
+def _corpus_stamp():
+    """A cheap watermark of how far each store has been written.
+
+    Stored in the index at build time and compared on search. A session
+    store APPENDS, so a growing max row id (or a newer session/mtime) means
+    rows exist that the index never saw. This is a watermark, not a
+    fingerprint: it is cheap enough to check on every search, and the
+    per-session probes below only run for the small set it flags.
+    """
+    st = {"at": time.time()}
+
+    def q(key, fn):
+        try:
+            st[key] = int(fn() or 0)
+        except Exception:
+            pass
+
+    if os.path.exists(HB):
+        q("hermes_max_id", lambda: ro(HB).execute(
+            "select coalesce(max(id),0) from messages").fetchone()[0])
+    if os.path.exists(ODB):
+        def _oc_rows():
+            db = ro(ODB)
+            t = _oc_tables(db)
+            n = 0
+            if t["v2msg"]:
+                n = db.execute("select coalesce(max(rowid),0) from session_message").fetchone()[0] or 0
+            if t["v1"] and t["v1msg"]:
+                n = max(n, db.execute("select coalesce(max(rowid),0) from message").fetchone()[0] or 0)
+            return n
+        q("opencode_max_rowid", _oc_rows)
+    if os.path.exists(CLINEDB):
+        def _cl():
+            db = ro(CLINEDB)
+            rows = db.execute("select updated_at from sessions").fetchall()
+            return max([to_epoch(r[0]) or 0 for r in rows] or [0])
+        q("cline_max_modified", _cl)
+    return st
+
+
+def _changed_sessions(stamp):
+    """[(harness, sid)] whose rows may have changed after `stamp` was taken.
+
+    None when a store could not be checked at all -- the caller must not
+    read that as "nothing changed". A store that is ABSENT is not an error:
+    it holds no sessions, so nothing in it can have changed. Every probe is
+    either O(new rows) (a rowid range) or a scan of a small session registry
+    / a stat() per file -- cheap enough to run on every search, unlike a
+    reindex (measured: ~2 min on a 66-hour-stale 136k-row corpus).
+    """
+    at = float(stamp.get("at") or 0)
+    out = set()
+
+    # ---- hermes: messages is append-only, sessions carries the update time
+    if os.path.exists(HB):
+        try:
+            db = ro(HB)
+            mx = int(stamp.get("hermes_max_id") or 0)
+            # appended rows: the PK range is exact and O(new)
+            out |= {("hermes", r[0]) for r in db.execute(
+                "select distinct session_id from messages where id > ?", (mx,))}
+            # in-place updates: hermes bumps last_activity_at
+            out |= {("hermes", r[0]) for r in db.execute(
+                "select id from sessions where last_activity_at > ?", (at,))}
+        except (OSError, sqlite3.Error):
+            return None
+
+    # ---- opencode: session_message is append-only; an in-flight message is
+    #      UPDATED after insert, and the session registry records that (ms)
+    if os.path.exists(ODB):
+        try:
+            db = ro(ODB)
+            t = _oc_tables(db)
+            mx = int(stamp.get("opencode_max_rowid") or 0)
+            if t["v2msg"]:
+                out |= {("opencode", r[0]) for r in db.execute(
+                    "select distinct session_id from session_message where rowid > ?",
+                    (mx,))}
+            if t["v1"] and t["v1msg"]:
+                out |= {("opencode", r[0]) for r in db.execute(
+                    "select distinct session_id from message where rowid > ?", (mx,))}
+            ms = int(at * 1000)
+            if t["v2"]:
+                out |= {("opencode", r[0]) for r in db.execute(
+                    "select id from session_v2 where time_updated > ?", (ms,))}
+            if t["v1"]:
+                out |= {("opencode", r[0]) for r in db.execute(
+                    "select id from session where time_updated > ?", (ms,))}
+        except (OSError, sqlite3.Error):
+            return None
+
+    # ---- cline: one registry row per session, with a modified time
+    if os.path.exists(CLINEDB):
+        try:
+            db = ro(CLINEDB)
+            for sid, lm in db.execute("select session_id, updated_at from sessions"):
+                if (to_epoch(lm) or 0) > at:
+                    out.add(("cline", sid))
+        except (OSError, sqlite3.Error):
+            return None
+
+    # ---- codex: one jsonl file per session, so mtime is the signal
+    try:
+        for f in _codex_all_files():
+            try:
+                if os.path.getmtime(f) <= at:
+                    continue
+            except OSError:
+                continue
+            sid = None
+            try:
+                with open(f, encoding="utf-8") as fh:
+                    for ln in fh:
+                        if '"session_meta"' not in ln:
+                            continue
+                        sid = (json.loads(ln).get("payload") or {}).get("session_id")
+                        break
+            except Exception:
+                pass
+            out.add(("codex", sid or os.path.basename(f)))
+    except OSError:
+        return None
+
+    # ---- agy: one directory per conversation under the brain root
+    try:
+        for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
+            if os.path.isdir(bd) and os.path.getmtime(bd) > at:
+                out.add(("agy", os.path.basename(bd)))
+    except OSError:
+        return None
+
+    # ---- omp / pi: the session list carries a modification time
+    for h in ("omp", "pi"):
+        try:
+            for mt, sid, _path, _h, _sz, _slug in omp_list_sessions(h, None):
+                if (mt or 0) > at:
+                    out.add((h, sid))
+        except Exception:
+            return None
+    return out
+
+
+def _index_freshness():
+    """(changed, skipped, known) for the corpus vs the stored stamp.
+
+    known=False means the index has no usable watermark (built by an older
+    version, or a probe failed), so an empty result from it proves nothing.
+    skipped are sessions the build could not index (too large) -- they must
+    be re-read from source too, or their rows are invisible to search.
+    """
+    con = _index_connect(create=False)
+    if con is None:
+        return (set(), set(), False)
+    try:
+        row = con.execute("select v from meta where k='stamp'").fetchone()
+        sk = con.execute("select v from meta where k='skipped'").fetchone()
+    finally:
+        con.close()
+    skipped = set()
+    if sk and sk[0]:
+        try:
+            skipped = {tuple(x) for x in json.loads(sk[0])}
+        except Exception:
+            skipped = set()
+    if not row or not row[0]:
+        return (set(), skipped, False)
+    try:
+        stamp = json.loads(row[0])
+    except Exception:
+        return (set(), skipped, False)
+    changed = _changed_sessions(stamp)
+    if changed is None:
+        return (set(), skipped, False)
+    return (changed, skipped, True)
+
+
 def _do_indexed_search(term, only=None):
     """Search via the FTS5 index, then VERIFY against the source.
 
-    FTS5 finds candidate sessions; each one is loaded and checked with
-    the same substring test the linear scan uses, so the hit set is
-    identical. The index can only make the search faster -- never
+    FTS5 finds candidate sessions; each one is confirmed with the same
+    substring test the linear scan uses, so the hit set is identical. Two
+    things keep that promise when the index is older than the corpus:
+    sessions changed since the build are re-read from the source (their
+    index rows are ignored, not trusted), and an index with no freshness
+    watermark falls back to the scan rather than calling an empty match
+    "no matches". The index can only make the search faster -- never
     change what it finds.
     """
     res = _index_search(term, limit=400)
@@ -4543,22 +4756,21 @@ def _do_indexed_search(term, only=None):
         # invalid FTS query -- use the old path
         _do_search_scan(term, only)
         return
-    if not res:
-        print(f"no matches for {term!r}")
+
+    changed, skipped_meta, known = _index_freshness()
+    changed |= skipped_meta          # never indexed -> never trust its rows
+    if only:
+        changed = {(h, s) for h, s in changed if h == only}
+
+    # A very stale index is better answered by the scan than by re-reading
+    # hundreds of sessions: the delta stops being a delta.
+    if len(changed) > 50:
+        _notice(f"search: {len(changed)} sessions changed since the index was "
+                f"built -- reading the sources directly (run `stm reindex`)")
+        _do_search_scan(term, only)
         return
 
-    # 1. candidate sessions from the FTS5 match
-    cands = []
-    seen = set()
-    for harness, sid, role, kind, snip in res:
-        if only and harness != only:
-            continue
-        if (harness, sid) in seen:
-            continue
-        seen.add((harness, sid))
-        cands.append((harness, sid))
-
-    # 2. the authoritative substring check, run INSIDE the index.
+    # The authoritative substring check runs INSIDE the index.
     #    FTS5 tokenizes, the scan does substring matching, so the token
     #    match is only a superset; this LIKE is what decides.
     hits_by_sess = {}
@@ -4584,17 +4796,67 @@ def _do_indexed_search(term, only=None):
         for h, s, role, kind, epoch, body in rows:
             if only and h != only:
                 continue
+            if (h, s) in changed:
+                continue      # re-read from the source below; the index is older
             hits_by_sess.setdefault((h, s), []).append((role, kind, body, epoch))
     finally:
         con.close()
 
+    # Sessions written after the index was built: the index cannot describe
+    # them, so read them from the source. This is what makes a stale index
+    # safe -- the delta covers what it missed, and its stale rows are NOT
+    # trusted (a row deleted or rewritten since the build would otherwise
+    # be reported as a hit).
+    skipped = []
+    for h, s in sorted(changed):
+        try:
+            drows, _info = _get_rows(h, s)
+        except _SessionTooLarge:
+            skipped.append((h, s))
+            continue
+        except Exception:
+            skipped.append((h, s))
+            continue
+        _redact_rows(drows)          # same output rule as the linear scan
+        for r in drows:
+            body = r.get("content") or ""
+            reason = r.get("reasoning") or ""
+            if reason:
+                body = (body + "\n" + reason) if body else reason
+            if not body or term.lower() not in body.lower():
+                continue
+            hits_by_sess.setdefault((h, s), []).append(
+                (r.get("role") or "", r.get("kind") or "", body, r.get("epoch")))
+    if skipped:
+        # Do not silently present a partial answer as a complete one.
+        _notice(f"search: {len(skipped)} session(s) changed since the index was built "
+                f"and could not be re-read: " +
+                ", ".join(f"{h}/{s}" for h, s in skipped[:3]))
+        known = False
+
+    # A session that no longer exists must not survive as an index hit.
+    if hits_by_sess:
+        alive = {}
+        for h in {h for h, _s in hits_by_sess}:
+            alive[h] = set(_all_session_ids(h))
+        hits_by_sess = {k: v for k, v in hits_by_sess.items()
+                        if k[1] in alive.get(k[0], ())}
+
     if not hits_by_sess:
-        # the index found nothing -- the scan is authoritative, and a
-        # search that says "no matches" when the scan would find some
-        # is a search that lost a result.
-        _do_search_scan(term, only)
+        # An empty index is NOT proof of "no matches": the corpus may have
+        # grown since the build, or the index may predate watermarks. The
+        # scan decides. (This was a real false-negative: a query for text
+        # added after the last reindex printed "no matches".)
+        if changed or skipped or not known:
+            _do_search_scan(term, only)
+        else:
+            print(f"no matches for {term!r}")
         return
-    print(f"## -- search {term!r} (fts5 index) --")
+    if changed:
+        _notice(f"search: {len(changed)} session(s) changed since the index was built; "
+                f"re-read them from source (run `stm reindex` to catch up)")
+    print(f"## -- search {term!r} (fts5 index"
+          f"{' + changed sessions' if changed else ''}) --")
     # every session with a hit is listed -- capping the LIST hid real
     # matches. The per-session detail lines are capped separately so a
     # common term does not print a thousand snippets.

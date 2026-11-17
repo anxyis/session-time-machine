@@ -182,7 +182,7 @@ def suite_filters(harness, sid):
     if msgs[0].get("model"):
         sub = str(msgs[0]["model"]).split("/")[0][:6]
         keep = jget(harness, sid, "--model", sub)
-        check(f"{harness}::{sid} --model keeps matches", keep.get("session",{}).get("counts",{}).get("msgs",0) == len(keep["messages"]))
+        check(f"{harness}::{sid} --model keeps matches", keep.get("session",{}).get("counts",{}).get("rows",0) == len(keep["messages"]))
         drop = jget(harness, sid, "--model", "NO_SUCH_MODEL_TOKEN_XYZ")
         check(f"{harness}::{sid} --model bogus drops all", len(drop.get("messages", [])) == 0)
     term = sample_rare_word(d) or "the"
@@ -332,15 +332,15 @@ def main():
             check("agy usage values are sane (output << input)",
                   u["output_tokens"] * 10 < u["input_tokens"],
                   f"input={u['input_tokens']} output={u['output_tokens']}")
-        # counts() buckets must sum exactly to msgs (no double-counting of
+        # counts() buckets must sum exactly to rows (no double-counting of
         # reasoning/tool_output into a_ok; developer rows get an explicit d: bucket)
         pk = run("agy", "--peek", asid)
-        m = re.search(r"msgs:\s*(\d+)\s*\(.*u:(\d+)\s+a-ok:(\d+)\s+a-tool:(\d+)\s+"
+        m = re.search(r"rows:\s*(\d+)\s*\(.*u:(\d+)\s+a-ok:(\d+)\s+a-tool:(\d+)\s+"
                       r"tool-out:(\d+)\s+reasoning:(\d+)\s+d:(\d+)\s+empty:(\d+)\s+"
                       r"lifecycle:(\d+)\s+errors:(\d+)\s+lost:(\d+)", pk.stdout)
         if m:
             tot = sum(int(x) for x in m.groups()[1:])
-            check("agy counts buckets sum to msgs (no double count)", tot == int(m.group(1)), f"sum={tot} msgs={m.group(1)}")
+            check("agy counts buckets sum to rows (no double count)", tot == int(m.group(1)), f"sum={tot} rows={m.group(1)}")
         else:
             check("agy counts line parseable", False, pk.stdout[:80])
         # Agy step `type` is a closed enum: every tool-result type (RUN_COMMAND,
@@ -1065,6 +1065,83 @@ def main():
               "complete" in _st.stdout and "INCOMPLETE" not in _st.stdout,
               _st.stdout[:200])
 
+        # ---- a STALE index must not hide results -----------------------
+        # Reproduced live: a session held a term in 13 messages, the index
+        # had 0 rows for it (built 66 h earlier) and `--search` printed
+        # "no matches" instantly -- the empty FTS result returned before
+        # the authoritative scan ever ran. The index is a cache; an empty
+        # cache proves nothing about the corpus, so anything written since
+        # the build must be re-read from the source.
+        if _fixdir:
+            import shutil as _sh
+            import json as _json2
+            import time as _tm
+            _stale = _tf2.mkdtemp(prefix="stm_stale_")
+            _ocdb = os.path.join(_stale, "opencode.db")
+            _sh.copy(os.path.join(_fixdir, "opencode.db"), _ocdb)
+            _e4 = dict(_e2)
+            _e4["STM_INDEX_DIR"] = os.path.join(_stale, "idx")
+            _e4["STM_OPENCODE_DB"] = _ocdb
+            _rb = subprocess.run([PY, S, "all", "--reindex"], capture_output=True,
+                                 text=True, env=_e4, timeout=600)
+            check("stale: the build the test starts from exits 0",
+                  _rb.returncode == 0, _rb.stderr[-200:])
+            _fw = subprocess.run([PY, S, "opencode", "--index-status"],
+                                 capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: a just-built index is reported as up to date",
+                  "up to date" in _fw.stdout, _fw.stdout[:200])
+            # the term exists ONLY in a row written after that build
+            _term = "zqstaledelta9911"
+            _ms = int(_tm.time() * 1000)
+            _c4 = _sq3.connect(_ocdb)
+            _c4.execute("insert into session_message (id, session_id, type, seq, "
+                        "time_created, time_updated, data) values (?,?,?,?,?,?,?)",
+                        ("msg_v2_stale", "ses_fixture02", "user", 99, _ms, _ms,
+                         _json2.dumps({"time": {"created": _ms},
+                                       "text": "delta only " + _term})))
+            _c4.commit(); _c4.close()
+            _hit = subprocess.run([PY, S, "opencode", "--search", _term],
+                                  capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: search finds a row added after the build",
+                  "ses_fixture02" in _hit.stdout and "no matches" not in _hit.stdout,
+                  (_hit.stdout + _hit.stderr)[:300])
+            check("stale: the result says the session was re-read from source",
+                  "changed" in (_hit.stdout + _hit.stderr),
+                  (_hit.stdout + _hit.stderr)[:300])
+            _st2 = subprocess.run([PY, S, "opencode", "--index-status"],
+                                  capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: index-status reports the staleness",
+                  "STALE" in _st2.stdout, _st2.stdout[:200])
+
+            # an index with NO watermark cannot answer "no matches" at all
+            _c4 = _sq3.connect(os.path.join(_stale, "idx", "index.db"))
+            _saved_stamp = _c4.execute(
+                "select v from meta where k='stamp'").fetchone()[0]
+            _c4.execute("delete from meta where k='stamp'")
+            _c4.commit(); _c4.close()
+            _nw = subprocess.run([PY, S, "opencode", "--index-status"],
+                                 capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: an unstamped index is reported as having no watermark",
+                  "NO WATERMARK" in _nw.stdout, _nw.stdout[:200])
+            _still = subprocess.run([PY, S, "opencode", "--search", _term],
+                                    capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: an unstamped index still finds the row",
+                  "ses_fixture02" in _still.stdout,
+                  (_still.stdout + _still.stderr)[:300])
+
+            # a session the build could NOT index is an untrusted hole too:
+            # restore the stamp and declare one skipped, then check --status
+            _c4 = _sq3.connect(os.path.join(_stale, "idx", "index.db"))
+            _c4.execute("insert or replace into meta values ('stamp', ?)",
+                        (_saved_stamp,))
+            _c4.execute("insert or replace into meta values ('skipped', ?)",
+                        (_json2.dumps([["opencode", "ses_fixture02"]]),))
+            _c4.commit(); _c4.close()
+            _sk = subprocess.run([PY, S, "opencode", "--index-status"],
+                                 capture_output=True, text=True, env=_e4, timeout=300)
+            check("stale: an unindexable session is reported as a hole",
+                  "too large to index" in _sk.stdout, _sk.stdout[:200])
+
         # a malformed FTS query must not crash
         _m = _run_env("hermes", "--search", '"unbalanced')
         check("index: a malformed FTS query does not crash",
@@ -1464,7 +1541,7 @@ def main():
               p.returncode == 0 and bool(p.stdout.strip()), f"rc={p.returncode}")
         pk = run_gate("opencode", "--peek", "ses_bigfixture")
         check("gate: --peek streams a refused session instead of failing",
-              pk.returncode == 0 and "msgs:" in pk.stdout, f"rc={pk.returncode} {pk.stderr[:120]}")
+              pk.returncode == 0 and "rows:" in pk.stdout, f"rc={pk.returncode} {pk.stderr[:120]}")
         tl = run_gate("opencode", "--tail", "ses_bigfixture", "3")
         check("gate: --tail reads a refused session",
               tl.returncode == 0 and "TAIL" in tl.stdout, f"rc={tl.returncode} {tl.stderr[:120]}")
@@ -1549,6 +1626,7 @@ def main():
                 best = (n, sid)
         return best[1] if best else None
 
+    _cnt_cases = []
     for _h in ("opencode", "hermes"):
         _sid = _small_session(_h)
         if not _sid:
@@ -1559,6 +1637,7 @@ def main():
         check(f"{_h}: a session loads for the bounded-read checks", bool(_full), str(len(_full)))
         if not _full:
             continue
+        _cnt_cases.append((_h, _sid, len(_full)))
 
         _w = (sessions._oc_window(_sid, want=3) if _h == "opencode"
               else sessions._hermes_window(_sid, want=3))
@@ -1623,6 +1702,36 @@ def main():
     _t = run_c("opencode", "--tail", _cli_sid, "2")
     check("cli: --tail says it read a window, not the session",
           _t.returncode == 0 and "directly from storage" in _t.stderr, _t.stderr[:120])
+
+    # ---- Bug B: one vocabulary, and counts describe the rows on screen ---
+    # A windowed view used to print "3 rows" next to a dict counted over the
+    # whole session. TRANSCRIPT/TAIL now count what they print, and the key
+    # is `rows` (normalized rows) everywhere -- messages are the CHUNKS unit.
+    for _h2 in ("opencode", "hermes"):
+        _sid2 = next((s for h, s, t in _cnt_cases if h == _h2 and t >= 4), None)
+        if not _sid2:
+            # the smallest session may be a stub; a window bug needs a
+            # session with more rows than the window asks for
+            try: _sid2 = sessions._get_latest_session(_h2)[1]
+            except Exception: _sid2 = None
+        if not _sid2:
+            continue
+        _tr2 = run_c(_h2, "--transcript", _sid2, "2")
+        _m2 = re.search(r"(\d+) rows in this view \| \{'rows': (\d+)", _tr2.stdout)
+        check(f"labels: {_h2} transcript N counts the window",
+              bool(_m2) and _m2.group(1) == _m2.group(2) == "2",
+              _tr2.stdout[:180])
+        _tl2 = run_c(_h2, "--tail", _sid2, "2")
+        _m3 = re.search(r"(\d+) rows in this view \| \{'rows': (\d+)", _tl2.stdout)
+        check(f"labels: {_h2} tail N counts the window",
+              bool(_m3) and _m3.group(1) == _m3.group(2) == "2",
+              _tl2.stdout[:180])
+    _pk2 = run_c("opencode", "--peek", _cli_sid)
+    check("labels: --peek calls them rows, not msgs",
+          "rows:" in _pk2.stdout and "msgs:" not in _pk2.stdout, _pk2.stdout[:180])
+    _cm2 = run_c("opencode", "--chunks", _cli_sid, "2")
+    check("labels: --chunks names its unit",
+          "messages" in _cm2.stdout or "rows" in _cm2.stdout, _cm2.stdout[:200])
 
     # ---- locked-db snapshot cap ------------------------------------------
     # ro() copies a locked db to /tmp. On a 1.4 GB db that is 1.4 GB of disk

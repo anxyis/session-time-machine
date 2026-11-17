@@ -117,14 +117,18 @@ class _SessionTooLarge(Exception):
         super().__init__(f"{tool}/{sid}: {size} bytes")
 
     def message(self):
+        opts = [
+            (f"stm {self.tool} --tail {self.sid} 20", "read the last rows (no full load)"),
+            (f"stm {self.tool} --chunks 8 {self.sid}", "split it into readable pieces"),
+            (f"stm {self.tool} --path {self.sid}", "print the raw file location"),
+            ("STM_MAX_SESSION_MB=0", "lift the limit (needs RAM to spare)"),
+        ]
+        w = max(len(o) for o, _ in opts)
+        lines = "".join(f"       {o:<{w}}  {d}\n" for o, d in opts)
         return (
             f"stm: {self.what} too large to load safely: {self.size / 1e6:.1f} MB raw "
             f"> limit {_MAX_SESSION_MB} MB ({self.tool}/{self.sid}).\n"
-            f"     loading it inflates several-fold in memory. options:\n"
-            f"       stm {self.tool} --tail {self.sid} 20   read the last rows (no full load)\n"
-            f"       stm {self.tool} --chunks 8 {self.sid}  split it into readable pieces\n"
-            f"       stm {self.tool} --path {self.sid}      print the raw file location\n"
-            f"       STM_MAX_SESSION_MB=0                     lift the limit (needs RAM to spare)")
+            f"     loading it inflates several-fold in memory. options:\n" + lines.rstrip("\n"))
 
 def ro(path):
     """Open a sqlite DB strictly read-only via URI. Raises FileNotFoundError if absent.

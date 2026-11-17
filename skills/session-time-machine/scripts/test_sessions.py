@@ -1449,15 +1449,29 @@ def main():
             e = dict(_genv); e.update({k: str(v) for k, v in over.items()})
             return subprocess.run([PY, S, *a], capture_output=True, text=True, env=e)
 
-        g = run_gate("opencode", "--peek", "ses_bigfixture")
-        check("gate: oversized session is refused (exit 3)", g.returncode == 3, f"rc={g.returncode}")
+        # The gate guards LOADING. A verb that streams (--peek) or reads one
+        # window (--tail, --chunk) does not load the session, so it must WORK
+        # on a session the gate refuses -- that is the point of the gate.
+        g = run_gate("opencode", "--json", "ses_bigfixture")
+        check("gate: a full load is refused (exit 3)", g.returncode == 3, f"rc={g.returncode}")
         check("gate: refusal explains itself", "too large" in g.stderr, g.stderr[:120])
         check("gate: refusal is not a traceback", "Traceback" not in g.stderr, g.stderr[:160])
         check("gate: refusal prints nothing to stdout", g.stdout.strip() == "", g.stdout[:80])
+        check("gate: refusal offers a bounded read",
+              "--chunk" in g.stderr and "--path" in g.stderr, g.stderr[:200])
         p = run_gate("opencode", "--path", "ses_bigfixture")
         check("gate: --path still resolves a refused session",
               p.returncode == 0 and bool(p.stdout.strip()), f"rc={p.returncode}")
-        o = run_gate("opencode", "--peek", "ses_bigfixture", STM_MAX_SESSION_MB=0)
+        pk = run_gate("opencode", "--peek", "ses_bigfixture")
+        check("gate: --peek streams a refused session instead of failing",
+              pk.returncode == 0 and "msgs:" in pk.stdout, f"rc={pk.returncode} {pk.stderr[:120]}")
+        tl = run_gate("opencode", "--tail", "ses_bigfixture", "3")
+        check("gate: --tail reads a refused session",
+              tl.returncode == 0 and "TAIL" in tl.stdout, f"rc={tl.returncode} {tl.stderr[:120]}")
+        ch = run_gate("opencode", "--chunks", "ses_bigfixture", "4")
+        check("gate: --chunks maps a refused session",
+              ch.returncode == 0 and "CHUNKS" in ch.stdout, f"rc={ch.returncode} {ch.stderr[:120]}")
+        o = run_gate("opencode", "--json", "ses_bigfixture", STM_MAX_SESSION_MB=0)
         check("gate: STM_MAX_SESSION_MB=0 lifts it", o.returncode == 0, f"rc={o.returncode}")
         s = run_gate("opencode", "--peek", "ses_fixture02", STM_MAX_SESSION_MB=100)
         check("gate: normal sessions are untouched", s.returncode == 0, f"rc={s.returncode}")
@@ -1503,6 +1517,147 @@ def main():
             sys.stdout, sys.stderr = _so, _se
     finally:
         shutil.rmtree(_tmpd, ignore_errors=True)
+
+    # ---- bounded reads: tail, peek, chunking -----------------------------
+    # The complaint that started this work: every verb cost the same, because
+    # every verb materialized the session. A cheap path is only worth having
+    # if it returns the SAME rows as the expensive one, so each check below
+    # pins the windowed read against a full load.
+    def _rsig(r):
+        return tuple((k, r[k]) for k in sorted(r) if k != "seq")
+
+    def _small_session(h):
+        """A session that EXISTS here: the fixture id when the fixture corpus
+        is what is mounted, otherwise the smallest real one. The live suite
+        runs against real data, where the fixture ids do not exist."""
+        ids = sessions._all_session_ids(h)
+        fix = "ses_fixture02" if h == "opencode" else "fixture0001"
+        if fix in ids:
+            return fix
+        best = None
+        for sid in ids[:60]:
+            try:
+                if h == "opencode":
+                    if sessions._oc_chunk_index(sid) is None:
+                        continue      # v1: the windowed reader does not apply
+                    n = len(sessions._oc_chunk_index(sid))
+                else:
+                    n = len(sessions._hermes_chunk_index(sid))
+            except Exception:
+                continue
+            if n and (best is None or n < best[0]):
+                best = (n, sid)
+        return best[1] if best else None
+
+    for _h in ("opencode", "hermes"):
+        _sid = _small_session(_h)
+        if not _sid:
+            skip(f"{_h}: bounded reads", "no session to read here")
+            continue
+        _full = (list(sessions._oc_iter(_sid)) if _h == "opencode"
+                 else list(sessions._hermes_iter(_sid)))
+        check(f"{_h}: a session loads for the bounded-read checks", bool(_full), str(len(_full)))
+        if not _full:
+            continue
+
+        _w = (sessions._oc_window(_sid, want=3) if _h == "opencode"
+              else sessions._hermes_window(_sid, want=3))
+        _trows = _w[0]
+        check(f"{_h}: tail window == the last rows of a full load",
+              len(_trows) == min(3, len(_full)) and
+              all(_rsig(a) == _rsig(b) for a, b in zip(_trows, _full[-len(_trows):])),
+              f"{len(_trows)} rows vs {len(_full)} total")
+
+        # peek must not need the list: its streamed tally has to match
+        _acc = sessions._StreamStats()
+        for _r in _full:
+            _acc.add(_r)
+        check(f"{_h}: streamed peek counts == full-load counts",
+              _acc.c == sessions.counts(_full), f"{_acc.c} != {sessions.counts(_full)}")
+        check(f"{_h}: streamed fidelity == full-load fidelity",
+              _acc.fidelity()["unrecovered"] == sessions.fidelity_report(_full)["unrecovered"],
+              f"{_acc.fidelity()['unrecovered']}")
+
+        _plan, _tot, _unit, _loaded = sessions._session_chunks(_h, _sid, 3)
+        check(f"{_h}: chunk plan is consecutive and non-empty",
+              bool(_plan) and _plan[0]["off"] == 0 and
+              all(p["off"] + p["cnt"] == q["off"] for p, q in zip(_plan, _plan[1:])) and
+              all(p["cnt"] > 0 for p in _plan),
+              str([(p["off"], p["cnt"]) for p in _plan]))
+        _got = []
+        for _p in _plan:
+            _rows, _i = (sessions._oc_window(_sid, offset=_p["off"], limit=_p["cnt"])
+                         if _h == "opencode" else
+                         sessions._hermes_window(_sid, offset=_p["off"], limit=_p["cnt"]))
+            _got.extend(_rows)
+        check(f"{_h}: chunks together == the whole session (no gap, no overlap)",
+              len(_got) == len(_full) and
+              all(_rsig(a) == _rsig(b) for a, b in zip(_got, _full)),
+              f"{len(_got)} vs {len(_full)}")
+
+    _cen = dict(os.environ); _cen["STM_NO_INDEX"] = "1"
+    def run_c(*a):
+        return subprocess.run([PY, S, *a], capture_output=True, text=True, env=_cen)
+
+    _cli_sid = _small_session("opencode")
+    _m = run_c("opencode", "--chunks", _cli_sid, "2")
+    check("cli: --chunks prints the map", _m.returncode == 0 and "CHUNKS" in _m.stdout,
+          _m.stderr[:120])
+    _c1 = run_c("opencode", "--chunk", _cli_sid, "1/2")
+    # a tiny session may collapse below the requested count (one big message
+    # cannot be split), so assert on the actual plan, not on "1/2"
+    check("cli: --chunk prints chunk 1", _c1.returncode == 0 and "CHUNK 1/" in _c1.stdout,
+          _c1.stderr[:120])
+    check("cli: a chunk says what comes next",
+          "END CHUNK 1/" in _c1.stdout and
+          ("next:" in _c1.stdout or "last chunk" in _c1.stdout),
+          _c1.stdout[-160:])
+    _bad = run_c("opencode", "--chunk", _cli_sid, "9/2")
+    check("cli: a chunk out of range exits 2", _bad.returncode == 2, f"rc={_bad.returncode}")
+    _fil = run_c("opencode", "--chunk", _cli_sid, "1/2", "--role", "user")
+    check("cli: chunk + row filter is refused (boundaries must not move)",
+          _fil.returncode == 2 and "filter" in _fil.stderr, _fil.stderr[:120])
+    _sz = run_c("opencode", "--chunk", _cli_sid, "1", "--chunk-size", "200")
+    check("cli: --chunk 1 --chunk-size derives the chunk count",
+          _sz.returncode == 0 and "CHUNK 1/" in _sz.stdout, _sz.stderr[:120])
+    _t = run_c("opencode", "--tail", _cli_sid, "2")
+    check("cli: --tail says it read a window, not the session",
+          _t.returncode == 0 and "directly from storage" in _t.stderr, _t.stderr[:120])
+
+    # ---- locked-db snapshot cap ------------------------------------------
+    # ro() copies a locked db to /tmp. On a 1.4 GB db that is 1.4 GB of disk
+    # and I/O for a read that may need five rows, so past the cap it must say
+    # no instead of copying.
+    _lockdir = tempfile.mkdtemp(prefix="stm_lock_")
+    _lk = os.path.join(_lockdir, "locked.db")
+    _con2 = _sq.connect(_lk)
+    _con2.execute("create table t (x)")
+    _con2.execute("insert into t values (1)")
+    _con2.commit()
+    _con2.isolation_level = None          # manual transactions
+    _con2.execute("BEGIN EXCLUSIVE")
+    _old_snap = sessions._MAX_SNAPSHOT_MB
+    try:
+        sessions._MAX_SNAPSHOT_MB = 0     # no cap: the copy fallback still works
+        _r0 = sessions.ro(_lk)
+        check("ro: a locked db falls back to a snapshot copy",
+              _r0.execute("select count(*) from t").fetchone()[0] == 1)
+        _r0.close()
+        sessions.ro_cleanup()
+        sessions._MAX_SNAPSHOT_MB = 0.000001
+        try:
+            sessions.ro(_lk)
+            check("ro: a locked db over the snapshot cap is refused", False, "it copied anyway")
+        except _sq.OperationalError as _e:
+            check("ro: a locked db over the snapshot cap is refused",
+                  "refusing to copy" in str(_e), str(_e)[:120])
+    finally:
+        sessions._MAX_SNAPSHOT_MB = _old_snap
+        _con2.execute("COMMIT")
+        _con2.close()
+        sessions.ro_cleanup()
+        shutil.rmtree(_lockdir, ignore_errors=True)
+
     print(f"\n=== {P} passed, {F} failed ===")
     sys.exit(0 if F == 0 else 1)
 

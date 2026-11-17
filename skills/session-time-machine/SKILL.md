@@ -13,14 +13,18 @@ differs per agent: `~/.claude/skills/session-time-machine/`, `.agents/skills/…
 ```bash
 S=./scripts/sessions.py          # from the skill directory
 python3 $S hermes --list 20
-python3 $S hermes --peek <ID>                 # size + fidelity before loading
-python3 $S hermes --jsonl <ID> | head -40     # chunkable, content=null where lost
+python3 $S hermes --peek <ID>                 # size + fidelity; streams, does not load
+python3 $S hermes --tail <ID> 20              # last rows only (no full load)
+python3 $S hermes --chunks <ID> 8             # map a big session into 8 bounded reads
+python3 $S hermes --jsonl <ID> | head -40     # lossless, content=null where lost
 python3 $S hermes --md <ID>                   # full, for read_file(offset=N)
 ```
-Tests: `python3 scripts/test_sessions.py` → **296 checks** (live: 290 pass) · **293/293** (fixture corpus, `tests/run_fixtures.sh`, what CI runs), all against live databases (no mocks). Re-run after any harness change.
-The 6 live failures are **environment gaps, not reader bugs** (omp has no sessions with
-tool outputs on this box; one agy usage-ratio assertion) and fail identically with or
-without the v2 reader and the size gate.
+Tests: `python3 scripts/test_sessions.py` → **321 checks** (live: 314 pass) · **318/318**
+(fixture corpus, `tests/run_fixtures.sh`, what CI runs). Re-run after any harness change.
+The 7 live failures are **environment gaps, not reader bugs**: five omp assertions on a box
+whose only omp sessions carry no tool calls, one agy usage-ratio assertion, and one search
+that misses because the local FTS index predates the session. Each reproduces identically on
+the pre-change script.
 
 ## Normalized row (one shape for every harness)
 ```
@@ -70,6 +74,49 @@ The rules that keep it honest, each one added because a test caught the opposite
 - **MODIFIED TOOL CALLS** — the tools called in *both* sessions but with *different arguments*. The argument hash ignores the volatile call ids, so the same call with a new id is not a modification. (Grouping by tool, not by arghash: two different sessions almost never share an arghash, so listing those said nothing.)
 - **PROMPT DRIFT** — the human's own messages compared: whether the opening intent changed, and the first message where they diverged. Harness-injected rows are skipped, as in the handoff pack.
 
+## Reading a big session in pieces (`--tail`, `--chunks`, `--chunk`)
+Every verb used to cost the same: `--peek` on a 34 MB opencode session took 118 MB of RAM
+and 0.7 s because it built the whole row graph to count it. Three reads now avoid the load:
+
+- **`--tail ID N`** walks messages **backwards** in small streamed pages and stops once N
+  rows exist, so cost is set by N, not by the session (34 MB session: **32 MB / 0.11 s**,
+  was 118 MB / 0.72 s). It prints a stderr line saying it read a window, because its counts
+  then describe the printed rows, not the session. `--peek` has session-wide counts.
+- **`--peek ID`** streams the rows through a tally and drops them (`_StreamStats`). Same
+  numbers as a full load (pinned by a test), **37 MB / 0.25 s** on the same session.
+- **`--chunks ID N`** prints the map without loading content; **`--chunk ID I/N`** loads
+  exactly one slice (**~38 MB / 0.2 s** each).
+
+A chunk is a contiguous **message** range, never a split message (its parts belong to it),
+and boundaries balance *raw bytes*, so chunks cost about the same even when the session is
+dominated by a few enormous tool outputs. Planning reads only `length()` in SQL — no JSON
+parsing, no content materialized:
+
+```
+## CHUNKS ses_fd1808… | harness=opencode | 8 chunk(s) | 587 messages | 34.2 MB raw
+    #  msgs          from -> to                           raw  read it with
+    1  0-94          08-23 17:31 IST -> 08-23 20:03 IST   4.6 MB  stm opencode --chunk ses_… 1/8
+    ...
+    8  518-586       08-24 18:39 IST -> 08-26 00:36 IST   4.0 MB  stm opencode --chunk ses_… 8/8
+```
+
+Rules that make it usable rather than approximate:
+- **Chunked reading is lossless.** A test reads every chunk back and compares it to a full
+  load: all 1607 rows of the 34 MB session are identical (only `seq` is window-local).
+- **The map is reproducible.** `--chunks ID N` and `--chunk ID I/N` compute the same
+  boundaries from the same data, so the `I/N` printed in the map is the one to ask for.
+  That is also why `--chunk` refuses row filters: a filter changes which rows exist, and
+  the boundaries would move under the reader.
+- **It says when it had to give you fewer chunks.** One message that is most of a session
+  cannot be split, so asking for 8 can yield 1 — the map prints the real count.
+- **Sized to the reader, not guessed by the tool.** A small-context agent asks for more
+  chunks; a large-context one asks for fewer. `--chunk-size BYTES` derives the count and
+  lets `--chunk` take a bare `I`.
+- **Native where the data allows it.** opencode v2 and hermes plan and read from SQL
+  windows. File-based harnesses (cline/codex/agy/omp/pi) have one transcript file per
+  session and no row window, so they plan over loaded rows — the size gate applies there.
+  Legacy-schema opencode sessions also use the full-load path (they are old and small).
+
 ## The handoff pack (`--handoff`)
 When a session dies and you need to start a new one that knows what you were doing, `--handoff` builds one block of text to paste into the fresh session:
 
@@ -93,6 +140,7 @@ harness = hermes|opencode|cline|codex|agy|omp|pi|all
 python3 $S <harness> --list [N]
 python3 $S <harness> --peek ID
 python3 $S <harness> --transcript ID [N] | --tail ID N | --preview ID [N]
+python3 $S <harness> --chunks ID N | --chunk ID I/N | --chunk-size BYTES
 python3 $S <harness> --md ID | --jsonl ID | --json ID
 python3 $S <harness> --export ID --out FILE --format md|jsonl|json|txt
 python3 $S <harness> --search TERM
@@ -107,6 +155,7 @@ python3 $S all --logs N               # agy run logs only
 ```
 stm ls [N]              stm peek <id|last>      stm cat <id|last>
 stm tail <id|last> [N]  stm preview <id|last>   stm search <query>
+stm chunks <id|last> N  stm chunk <id|last> I/N stm chunk <id> I --chunk-size BYTES
 stm summary <id|last>   stm diff <id1> <id2>    stm handoff <id|last>
 stm path <id|last>      stm harnesses           stm version
 stm status              stm reindex             stm completion bash|zsh|fish
@@ -117,7 +166,7 @@ Prefix a harness to scope it: `stm codex tail last 5`. Bare `stm` == `stm ls 10`
 - **`last`** (aliases `@last`, `latest`, `-1`) resolves to the newest session, globally or within the given harness. It honours `--source`, so it never returns a session `stm ls` would have hidden (default scope excludes `cron`; use `--source cron` / `--source all`).
 - **Prefixes** work when unique. A prefix matching two sessions exits **2** as ambiguous — never a coin flip. Pass ≥8 chars or a full id.
 - **A miss exits 2** with `error: no session matching '<id>'` on stderr and empty stdout, for every id-taking verb. Never assume a zero-message session means success. `stm codex peek <hermes-id>` is a miss, not a cross-harness fallback.
-- **A session too big to load exits 3**, `out of memory during the load` exits 4 — both with a message on stderr and empty stdout, never a traceback. `STM_MAX_SESSION_MB` (default **100**, `0` disables) is the pre-load size gate: it refuses a session whose raw data is bigger instead of inflating it in RAM. `--path` still works for a refused session, so the caller can read the raw file in chunks. This exists because one 486 MB cline transcript took an embedded caller's whole service down three times; see the gotcha below.
+- **A session too big to load exits 3**, `out of memory during the load` exits 4 — both with a message on stderr and empty stdout, never a traceback. `STM_MAX_SESSION_MB` (default **100**, `0` disables) is the pre-load size gate: it refuses a session whose raw data is bigger instead of inflating it in RAM. The gate guards **loading only** — `--peek`, `--tail`, `--chunks` and `--chunk` deliberately still work on a refused session (that is what the gate is for), and the exit-3 message says so. `--path` still works too. An individual chunk larger than the limit also exits 3, naming the chunk. This exists because one 486 MB cline transcript took an embedded caller's whole service down three times; see the gotcha below.
 - `@session:<harness>/<id>` and `<harness>/<id>` are accepted (the form `--handoff` emits).
 
 ## Composable filters (AND semantics; applied before printing)
@@ -137,6 +186,9 @@ Filters SELECT rows only — they never mutate a row, so a surviving row is iden
                       seed a fresh session
 --handoff-budget N    token budget for the handoff tail (default 4000)
 --handoff-tail N      max rows considered for the tail (default 40)
+--chunks ID N         map a session into N message-range chunks (no load)
+--chunk ID I/N        print chunk I of N (one bounded read)
+--chunk-size BYTES    target raw bytes per chunk; --chunk then takes I
 --context live       hermes: only the rows in the model's live context
 --context compacted  hermes: only the rows compacted away (content kept)
 --include-lifecycle   un-hide [lifecycle] rows (default: hidden)
@@ -160,7 +212,13 @@ against a fixture corpus instead of live data:
 Load safety: `STM_MAX_SESSION_MB` (default `100`, `0` disables) is a pre-load size
 gate — a session whose raw data is bigger is refused with exit 3 rather than
 inflated in RAM. It applies to every path that loads a whole session, including
-the linear search fallback; `--path` still resolves a refused session.
+the linear search fallback and one oversized chunk. Streaming verbs (`--peek`,
+`--tail`, `--chunks`, `--chunk`) and `--path` still work on a refused session.
+
+`STM_MAX_SNAPSHOT_MB` (default `1024`, `0` disables) caps the other copy: when a
+database is locked by a live writer, `ro()` falls back to copying it into `/tmp`.
+That fallback is O(file) on disk and I/O, so past the cap it now fails with a
+reason instead of duplicating a multi-GB file for a read that may need five rows.
 
 ## Harness coverage (verified 2026-10-22)
 | Capability | Hermes | OpenCode | Cline | Codex | Agy | Omp | Pi |
@@ -171,6 +229,9 @@ the linear search fallback; `--path` still resolves a refused session.
 | search | ✅ (content+tool_calls) | ✅ (`part.text` **and** v2 inline content) | ✅ | ✅ (rollout text) | ✅ (plaintext transcript) | ✅ (raw line scan) | ✅ (same) |
 | export md/jsonl/json/txt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | fidelity report | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+Chunked reading (`--chunks`/`--chunk`) is native for Hermes and opencode v2 (SQL windows);
+for the file-based harnesses it plans over loaded rows, so the load gate applies there.
 
 - **Hermes** — `~/.hermes/state.db` (epoch **seconds**). `api_content` recovered for interrupted responses (tagged `[empty: … response interrupted …]`); never fabricated.
 - **OpenCode** — `~/.local/share/opencode/opencode.db` (epoch **ms**). **TWO schemas live in that one file**:
@@ -197,8 +258,12 @@ Three guards, all on by default, all overridable:
   explicit untrusted-data banner. Tool output can contain text crafted to look like
   instructions; the fence tells the reader it is data, not commands.
 - **Context budget** (`--budget N`, default 120000 chars; `--budget 0` = unlimited) —
-  `--transcript`/`--md`/`--preview`/`--tail` cap the printed body and state exactly how
+  `--transcript`/`--md`/`--preview`/`--chunk` cap the printed body and state exactly how
   much was left out. `--json`/`--jsonl`/`--export` stay lossless.
+  On **`--tail`** the budget now **clips an oversized row** instead of trimming the row
+  set. `--tail N` is a promise about *which* rows (the last N), so a character budget
+  must not silently change that to "the last N after dropping everything before some
+  offset" — which is what it used to do, with a marker row the legend did not mention.
 
 The budget exists because the tool's own failure mode is the one it must not cause:
 a 2.8M-char dump into an agent's context is what killed the 2026-10-21 session.
@@ -213,7 +278,11 @@ a 2.8M-char dump into an agent's context is what killed the 2026-10-21 session.
 - **`last` respects `--source`, so it agrees with `ls`.** `last` resolves to the newest session *within the current source filter*, not the newest overall. Default (`--source` unset) hides `cron`, so `stm peek last` will not hand you a cron run; use `--source cron` for those or `--source all` for everything regardless. This is a fix for the earlier divergence where `--source cli last` could return an excluded cron session.
 - **The installed skill copies are copies, not symlinks.** `install.sh` rsync-style copies `skills/session-time-machine/` into every agent's skills dir (`~/.hermes/skills/devops/…`, `~/.codex/skills/…`, `~/.config/opencode/skills/…`, and the rest of the `AGENTS` list). Editing the repo checkout does **not** update the copy an agent actually loads; the `stm` CLI on `PATH` is a symlink to the repo, so the two can drift. After changing the repo, either re-run `./install.sh --agent hermes-agent` or `cp -p` the touched files into the loaded copy, then diff to confirm.
 - **A harness can change its schema without changing its name, and a reader that knows only the old shape fails SILENTLY.** opencode 1.19 started writing new sessions to `session_v2` + `session_message` (parts inline in `data.content`) and left the legacy `session`/`message`/`part` tables holding only the old ones. The reader still pointed at the legacy tables, so it listed nothing new, loaded nothing new, `last` resolved to a month-old session, and the FTS index skipped every session created since the upgrade — with **no error anywhere**. It looked exactly like "there are no sessions". The tell: `stm <harness> --list` newest-first should have today's date at the top. **Check the newest row's date first** whenever a harness reports nothing. Every path that touches a harness's session registry must read *all* the schemas that registry has, from ONE shared helper — a per-path `select … from session` is how the gap survives a refactor.
-- **A guard on one entry point guards nothing.** The load-size gate was first written into `_get_rows`, which is where `peek`/`summary`/`tail`/`export`/the indexer all arrive — it looked complete and its docstring promised `exit 3`. But the OOM it was written for entered through `cline_search` → `_cline_rows`, a direct load that never touches `_get_rows`, so the guard could not fire on the only path that had ever crashed. Before trusting any gate, **enumerate the call sites of the primitive** (`grep -n '_cline_rows('`) and then **prove it by tripping it** (`STM_MAX_SESSION_MB=1 stm opencode --peek <id>` — you should get exit 3, one stderr line, no traceback). Reading the diff tells you what the author intended; forcing the limit tells you what the code does. Same rule for the memory-safety exit codes: a docstring saying "exit 3" is not an `except` clause.
+- **A guard on one entry point guards nothing.** The load-size gate was first written into `_get_rows`, which is where `peek`/`summary`/`tail`/`export`/the indexer all arrive — it looked complete and its docstring promised `exit 3`. But the OOM it was written for entered through `cline_search` → `_cline_rows`, a direct load that never touches `_get_rows`, so the guard could not fire on the only path that had ever crashed. Before trusting any gate, **enumerate the call sites of the primitive** (`grep -n '_cline_rows('`) and then **prove it by tripping it** (`STM_MAX_SESSION_MB=1 stm opencode --json <id>` — you should get exit 3, one stderr line, no traceback; use `--json`, not `--peek`, because `--peek` now streams and is *supposed* to succeed). Reading the diff tells you what the author intended; forcing the limit tells you what the code does. Same rule for the memory-safety exit codes: a docstring saying "exit 3" is not an `except` clause.
+- **Resolving a session by loading it costs a second full load on every verb.** `_resolve_session` used to confirm an id by calling `_get_rows` and looking at the result — so `--tail 5` on a 34 MB session read and inflated the whole session once to learn it exists, then again to render. Resolution now goes through the **session registry** (`_all_session_ids`), with a load fallback only for a harness whose ids are not enumerable (codex file metadata). Corollary: any "is this id real?" check must not be implemented as a parse.
+- **An optimization is only as good as its worst page.** `--tail` first walked backwards with `fetchall()` on a 64-message page. Peak memory stayed at 118 MB for `--tail 40` because one page could be most of the session's bytes — the *rows* were bounded, the *page* was not. The fix was a cursor plus a 4–16 message page and stopping the *parse* (not just the append) once N rows exist. Measure the verb you claim to have fixed, at the N values people use; a 5-row test hid this.
+- **Three copies of a format loop is how half a fix ships.** The v1-vs-v2 tool-part difference (`tool`/`state.output` vs `name`/`state.content`) was fixed in the full loader and missed in the preview path, twice, because each path had its own copy of the expansion loop. Part expansion (`_oc_part_rows`), hermes row shaping (`_hermes_msg_rows`) and the counts tally (`_count_add`) now live in exactly one place; `_opencode_load`/`_hermes_rows` are thin list wrappers over the same generators the windowed readers use. When adding a windowed read, reuse the expander — do not write "basically the same" code.
+- **Iterating a `set` makes output non-deterministic.** `KINDS` is a `set`, and `{k: 0 for k in KINDS}` gave `fidelity.by_kind` a different key ORDER on every process (Python randomizes string hashes). Two identical `--json` runs were not byte-comparable, which breaks diffing and golden tests. Any dict built from a set that reaches output must be `sorted()` first. It surfaced only because a golden-diff harness ran the same command twice.
 - **Docs drift faster than the code, and the drift is always in the same direction: numbers too low, flags invented.** A 2026-10-23 audit found README advertising a `--raw` flag that never existed (the real one is `--no-redact`, stated 7 lines later), claiming `pathlib` where the code uses `os.path` 94x, showing `--since 7d` when the arg is `type=int`, test counts ~2.5x stale, and SKILL.md listing 6 harnesses with omp/pi missing plus none of the human verbs. Sweep before any release with: `grep -nE '\b(91|98|109|116)\b|--raw|pathlib|all five' README.md skills/*/SKILL.md`, and check every advertised flag exists — `for f in --path --harnesses …; do grep -q "\"$f\"" scripts/sessions.py || echo "MISSING $f"; done`. Re-run both suites and take the counts from the actual output, never from the last time you looked.
 
 ## Testing
@@ -226,6 +295,14 @@ a 2.8M-char dump into an agent's context is what killed the 2026-10-21 session.
 - Codex: no `world_state`/`turn_context` leak by default; `--include-lifecycle` surfaces them; tool envelope present; list timestamps are dates, not raw keys.
 | Agy: `fidelity.complete:true` via `transcript_full.jsonl`; model recovered from `gen_metadata` (field 1→19 `model_id`) when `settings.json` omits it; `session.usage` token fields decode to sane per-generation values (`output << input`, e.g. 31.6M uncached-input / 271M cache-read for a 4444-step session); `--search` returns the session from the plaintext transcript; `counts()` buckets sum exactly to `msgs` (no double-counting of `reasoning`/`tool_output` into `a_ok`; developer rows get a `d:` bucket).
 | Omp/Pi: the session jsonl is event-sourced — every line is an event with `id`/`parentId`. `message` events carry `role=user|assistant|toolResult`; content parts are `text`/`thinking`/`toolCall`/`image`. A tool result is a **separate `role=toolResult` message** carrying the same `toolCallId` as the call, so calls and results pair exactly (`tool_call` count == `tool_output` count, verified 188/188 on the live session). `custom`/`custom_message` events (tool_execution_start, async-result, …) become lifecycle/developer rows. `model_change` → model; `model_usage` → session-level usage (input/output/cacheRead/cacheWrite/cost), never summed into rows. The `session` header carries the authoritative start time — the `title` event's `updatedAt` is the *rename* time, so the title is stamped with the session start. A tool call with no result is reported in `fidelity.unrecovered`.
+- Bounded reads: the tail window equals the last rows of a full load; the streamed peek
+  tally equals `counts()`/`fidelity_report()`; chunk plans are consecutive, non-empty, and
+  read back to the whole session with no gap and no overlap (both DB harnesses).
+- Chunk CLI: map, `I/N`, out-of-range exits 2, a row filter is refused (boundaries must not
+  move), `--chunk I --chunk-size BYTES` derives the count, `--tail` says it read a window.
+- The size gate refuses a full load (exit 3) but **allows** `--peek`/`--tail`/`--chunks` on
+  the same session, and `STM_MAX_SESSION_MB=0` lifts it; the locked-DB copy honors
+  `STM_MAX_SNAPSHOT_MB` and still works when the cap is lifted.
 - Ordering (epoch non-decreasing), `--clip` marker, `--export` jsonl==json message count, `all --list`/`all --search` exit 0.
 
 Run: `python3 scripts/test_sessions.py` (live data) or `bash tests/run_fixtures.sh`
@@ -235,8 +312,9 @@ Run: `python3 scripts/test_sessions.py` (live data) or `bash tests/run_fixtures.
 `tests/fixtures/` holds one synthetic session per harness, built to the real schema
 (hermes/opencode/cline DBs, a codex rollout with the real `custom_tool_call` shape, an
 agy brain transcript + `gen_metadata` protobuf, and the shared omp/pi event jsonl). The
-fixture suite (293 checks) needs no harness installed and no personal data. The live
-suite (296 checks) asserts the same invariants against real sessions. CI runs the
+fixture suite (318 checks) needs no harness installed and no personal data. The live
+suite (321 checks) asserts the same invariants against real sessions, and skips the
+fixture-id-specific bounded-read checks when those ids are not present. CI runs the
 fixture suite, the installer self-test, the bash-3.2 check, and a secret scan.
 
 `tests/captures/` holds SANITIZED REAL captures -- actual sessions, secrets

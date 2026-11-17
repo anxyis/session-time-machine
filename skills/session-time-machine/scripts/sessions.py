@@ -36,7 +36,7 @@ Filters (composable, AND-ed; apply to any row-producing command):
   --clip N            truncate display body to N chars with an explicit marker
 """
 import argparse, collections, json, sqlite3, sys, os, glob, datetime, signal, re, subprocess
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 # SIGPIPE does not exist on Windows, and setting it unguarded made the
 # import fail there -- while the README says Windows works.
 if hasattr(signal, "SIGPIPE"):
@@ -101,23 +101,30 @@ def _mb_from_env(var, default=None):
         return default
 
 _MAX_SESSION_MB = _mb_from_env("STM_MAX_SESSION_MB", 100)
+# The locked-DB fallback copies the whole file into /tmp. Coping with a 1.4 GB
+# database that way costs 1.4 GB of disk, four attempts and a lot of I/O -- for
+# a read that only needs a few rows. Past this size, fail with a reason instead.
+# 0 disables the cap.
+_MAX_SNAPSHOT_MB = _mb_from_env("STM_MAX_SNAPSHOT_MB", 1024)
 
 
 class _SessionTooLarge(Exception):
     """Raised BEFORE a session is loaded, when its raw size exceeds the
     gate. Loading inflates raw bytes several-fold in RAM, so refusing with
     a clean, parseable error is cheaper than dying mid-parse."""
-    def __init__(self, tool, sid, size):
-        self.tool, self.sid, self.size = tool, sid, size
+    def __init__(self, tool, sid, size, what="session"):
+        self.tool, self.sid, self.size, self.what = tool, sid, size, what
         super().__init__(f"{tool}/{sid}: {size} bytes")
 
     def message(self):
         return (
-            f"stm: session too large to load safely: {self.size / 1e6:.1f} MB raw "
+            f"stm: {self.what} too large to load safely: {self.size / 1e6:.1f} MB raw "
             f"> limit {_MAX_SESSION_MB} MB ({self.tool}/{self.sid}).\n"
             f"     loading it inflates several-fold in memory. options:\n"
-            f"       stm {self.tool} --path {self.sid}    print the raw file (read it in chunks)\n"
-            f"       STM_MAX_SESSION_MB=0                  lift the limit (needs RAM to spare)")
+            f"       stm {self.tool} --tail {self.sid} 20   read the last rows (no full load)\n"
+            f"       stm {self.tool} --chunks 8 {self.sid}  split it into readable pieces\n"
+            f"       stm {self.tool} --path {self.sid}      print the raw file location\n"
+            f"       STM_MAX_SESSION_MB=0                     lift the limit (needs RAM to spare)")
 
 def ro(path):
     """Open a sqlite DB strictly read-only via URI. Raises FileNotFoundError if absent.
@@ -142,7 +149,7 @@ def ro(path):
     try:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
         try:
-            con.execute("PRAGMA busy_timeout=1000")
+            _ro_pragmas(con)
             con.execute("select count(*) from sqlite_master").fetchone()
             return con
         except sqlite3.Error:
@@ -150,6 +157,18 @@ def ro(path):
             raise
     except sqlite3.OperationalError:
         pass
+    # Locked. Copying is the safe fallback, but it is O(file) on disk and the
+    # file can be gigabytes -- so bail out with a reason instead of silently
+    # duplicating 1.4 GB into /tmp up to four times.
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    if _MAX_SNAPSHOT_MB and size > _MAX_SNAPSHOT_MB * 1024 * 1024:
+        raise sqlite3.OperationalError(
+            f"database is locked and {size / 1e6:.0f} MB -- refusing to copy it "
+            f"into /tmp (raise STM_MAX_SNAPSHOT_MB, currently {_MAX_SNAPSHOT_MB}; "
+            f"0 disables the cap)")
     # Locked -- fall back to a temp copy.
     #
     # Copying db then -wal is NOT atomic: a writer checkpointing between the
@@ -198,6 +217,22 @@ def ro(path):
 _ro_tmpdirs = set()
 # connections that are reading a SNAPSHOT copy rather than the live db
 _ro_snapshots = {}
+
+
+def _ro_pragmas(con):
+    """Pin the read-connection memory defaults.
+
+    These are the values SQLite already uses (2 MiB page cache, temp b-trees
+    in a file), so this is not a speedup -- it is a guard. A distro build or a
+    future SQLite with a bigger default page cache, or temp_store=MEMORY,
+    would let ONE query allocate on behalf of the whole process, and a
+    read-only inspector has no business holding a write-sized cache.
+    """
+    try:
+        con.execute("PRAGMA cache_size=-2000")   # 2000 KiB, not 2000 pages
+        con.execute("PRAGMA temp_store=FILE")
+    except sqlite3.Error:
+        pass
 
 
 def ro_is_snapshot(con):
@@ -359,7 +394,10 @@ def _dangling_calls(rows, already=()):
 
 def fidelity_report(rows, sid=None, harness=None):
     """Counts + explicit 'what was not recovered' so nothing is silently lost."""
-    c = {k: 0 for k in KINDS}
+    # sorted(): KINDS is a SET, so its iteration order varies with Python's
+    # hash seed -- two runs of the same command emitted the same JSON with a
+    # different key order, which makes exports undiffable.
+    c = {k: 0 for k in sorted(KINDS)}
     words = 0
     unrec = []
     for r in rows:
@@ -485,25 +523,99 @@ def _legend(sid, harness, n, c, label):
                  "[thinking] CoT | [lifecycle] internal | [error] fault")
     print(f"## {label} {sid} | harness={harness} | {n} rows | {c} | {taglegend}")
 
+def _empty_counts():
+    return {"msgs": 0, "u": 0, "a_ok": 0, "a_tool": 0, "a_lost": 0, "tool": 0,
+            "d": 0, "reasoning": 0, "empty": 0, "lifecycle": 0, "error": 0, "words": 0}
+
+
+def _count_add(c, r):
+    """Tally ONE row into a counts dict (see counts())."""
+    c["msgs"] += 1
+    c["words"] += len(r["content"] or "")
+    if r["role"] == "user": c["u"] += 1
+    elif r["role"] == "developer": c["d"] += 1
+    elif r["role"] == "assistant":
+        if r["kind"] == "tool_call": c["a_tool"] += 1
+        elif r["kind"] == "message": c["a_ok"] += 1
+        elif r["kind"] in ("empty", "error"): c["a_lost"] += 1
+        # reasoning/tool_output/lifecycle counted in their own buckets below
+    if r["kind"] == "tool_output": c["tool"] += 1
+    if r["kind"] == "reasoning": c["reasoning"] += 1
+    if r["kind"] == "empty": c["empty"] += 1
+    if r["kind"] == "lifecycle": c["lifecycle"] += 1
+    if r["kind"] == "error": c["error"] += 1
+
+
 def counts(rows):
-    c = {"msgs": 0, "u": 0, "a_ok": 0, "a_tool": 0, "a_lost": 0, "tool": 0,
-         "d": 0, "reasoning": 0, "empty": 0, "lifecycle": 0, "error": 0, "words": 0}
+    c = _empty_counts()
     for r in rows:
-        c["msgs"] += 1
-        c["words"] += len(r["content"] or "")
-        if r["role"] == "user": c["u"] += 1
-        elif r["role"] == "developer": c["d"] += 1
-        elif r["role"] == "assistant":
-            if r["kind"] == "tool_call": c["a_tool"] += 1
-            elif r["kind"] == "message": c["a_ok"] += 1
-            elif r["kind"] in ("empty", "error"): c["a_lost"] += 1
-            # reasoning/tool_output/lifecycle counted in their own buckets below
-        if r["kind"] == "tool_output": c["tool"] += 1
-        if r["kind"] == "reasoning": c["reasoning"] += 1
-        if r["kind"] == "empty": c["empty"] += 1
-        if r["kind"] == "lifecycle": c["lifecycle"] += 1
-        if r["kind"] == "error": c["error"] += 1
+        _count_add(c, r)
     return c
+
+class _StreamStats:
+    """counts() + fidelity_report() + the peek header facts, one row at a time.
+
+    Same numbers as the list-based versions, but rows are tallied and dropped
+    instead of kept: `--peek` on a 34 MB session should not build the session
+    to count it. The dangling-call rule mirrors _dangling_calls(): a tool call
+    is unresolved if no tool_output arrives before the next
+    message/reasoning/empty row, and adapter-reported gaps win.
+    """
+
+    def __init__(self):
+        self.c = _empty_counts()
+        self.by_kind = {k: 0 for k in sorted(KINDS)}
+        self.chars = 0
+        self.ctx = {"live": 0, "compacted": 0, "retained": 0}
+        self.notes = []          # rows' own unrecovered notes, in row order
+        self.pending = []        # (seq, names) of calls awaiting a result
+        self.dangling = []
+        self.first_ts = None
+        self.last_ts = None
+        self.first_user = None
+        self.n = 0
+
+    def _flush(self):
+        for seq, names in self.pending:
+            nm = ", ".join(names) or "?"
+            self.dangling.append(f"seq{seq}: tool call ({nm}) has no result")
+        self.pending = []
+
+    def add(self, r):
+        self.n += 1
+        _count_add(self.c, r)
+        k = r["kind"]
+        self.by_kind[k] = self.by_kind.get(k, 0) + 1
+        self.chars += len(r["content"] or "")
+        for u in r["unrecovered"]:
+            self.notes.append(f"seq{r['seq']}: {u}")
+        for tag in ("live", "compacted", "retained"):
+            if tag in (r.get("tags") or []):
+                self.ctx[tag] += 1
+                break
+        if self.first_ts is None:
+            self.first_ts = r["ts"]
+        self.last_ts = r["ts"]
+        if (self.first_user is None and r["role"] == "user" and r["content"]):
+            self.first_user = r["content"]
+        if k == "tool_call":
+            self.pending.append((r["seq"], r.get("tool_names") or []))
+        elif k == "tool_output":
+            self.pending = []
+        elif k in ("message", "reasoning", "empty"):
+            self._flush()
+
+    def fidelity(self):
+        self._flush()
+        unrec = list(self.notes)
+        # _dangling_calls(rows, already) suppresses positional findings when
+        # the adapter reported a "has no result" itself.
+        if not any("has no result" in str(u) for u in unrec):
+            unrec.extend(self.dangling)
+        return {"rows": self.n, "by_kind": self.by_kind, "content_chars": self.chars,
+                "context": self.ctx, "unrecovered": unrec,
+                "complete": len(unrec) == 0}
+
 
 def print_transcript(rows, sid, harness, c, n=None, clipn=None):
     rows = rows if n is None else rows[:n]
@@ -686,73 +798,168 @@ def hermes_search(term):
         print(f"{sid} | {clip(model,12)} | {clip(prov,10)} | {ist(ts)} [{role:9}] {clip(c,110)}")
     if not res: print("(no matches)", file=sys.stderr)
 
-def _hermes_rows(sid):
-    db = ro(HB)
-    r = db.execute("select model, billing_provider from sessions where id=?", (sid,)).fetchone()
-    model, provider = (r or (None, None))
-    dbrows = db.execute(
-        "select role, timestamp, content, reasoning_content, tool_calls, "
-        "api_content, finish_reason, tool_name, effect_disposition, "
-        "compacted, active, _compressed_summary from messages "
-        "where session_id=? and role!='session_meta' order by timestamp", (sid,)).fetchall()
-    if not dbrows:
-        return []
+def _hermes_msg_rows(sid, i, rec, model, provider):
+    """Normalized rows for ONE hermes message -> list.
+
+    One message can become two rows (prose + tool_call) and the assistant
+    branch is the only place that knows which. Shared by the full load, the
+    tail read and the chunk read so those three cannot disagree about it.
+    `i` is the message's index in the session -- the row `seq`.
+    """
+    (role, ts, content, reasoning, tcs, api_content, finish, tname, eff,
+     compacted, active, csum) = rec
     out = []
-    for i, (role, ts, content, reasoning, tcs, api_content, finish, tname, eff,
-            compacted, active, csum) in enumerate(dbrows):
-        names = _tool_names(tcs)
-        # Context state of this row:
-        #   live      -- in the model's live context right now
-        #   compacted -- superseded by a context compaction; content is still
-        #                here, but the model sees a summary instead
-        #   retained  -- older, kept, not compacted, outside the current window
-        ctx = "live" if active else ("compacted" if compacted else "retained")
-        if role == "tool":
-            out.append(row("hermes", sid, i, "tool", ist(ts), "tool_output",
-                           content=content, model=model, provider=provider, epoch=ts,
-                           tags=[ctx]))
-        elif role == "assistant":
-            rc = reasoning or ""
-            is_err = bool(finish and "stop" in str(finish) and eff and "error" in str(eff).lower())
-            if content:
-                out.append(row("hermes", sid, i, "assistant", ist(ts), "message", content=content,
-                               reasoning=rc, tool_names=names, model=model, provider=provider,
-                               epoch=ts, is_error=is_err, tags=[ctx]))
-                if names:
-                    # the turn ALSO carried tool calls -- the prose row
-                    # must not swallow them, or the arguments are lost
-                    out.append(row("hermes", sid, i, "assistant", ist(ts), "tool_call",
-                                   reasoning=None,
-                                   content=_verbatim(tcs),
-                                   tool_names=names, tool_call_id=tname, model=model, provider=provider,
-                                   epoch=ts, tags=[ctx],
-                                   sub="tool_call: " + ", ".join(clip(x,100) for x in names)))
-                    names = []
-            elif names:
-                out.append(row("hermes", sid, i, "assistant", ist(ts), "tool_call", reasoning=rc,
+    names = _tool_names(tcs)
+    # Context state of this row:
+    #   live      -- in the model's live context right now
+    #   compacted -- superseded by a context compaction; content is still
+    #                here, but the model sees a summary instead
+    #   retained  -- older, kept, not compacted, outside the current window
+    ctx = "live" if active else ("compacted" if compacted else "retained")
+    if role == "tool":
+        out.append(row("hermes", sid, i, "tool", ist(ts), "tool_output",
+                       content=content, model=model, provider=provider, epoch=ts,
+                       tags=[ctx]))
+    elif role == "assistant":
+        rc = reasoning or ""
+        is_err = bool(finish and "stop" in str(finish) and eff and "error" in str(eff).lower())
+        if content:
+            out.append(row("hermes", sid, i, "assistant", ist(ts), "message", content=content,
+                           reasoning=rc, tool_names=names, model=model, provider=provider,
+                           epoch=ts, is_error=is_err, tags=[ctx]))
+            if names:
+                # the turn ALSO carried tool calls -- the prose row
+                # must not swallow them, or the arguments are lost
+                out.append(row("hermes", sid, i, "assistant", ist(ts), "tool_call",
+                               reasoning=None,
                                content=_verbatim(tcs),
                                tool_names=names, tool_call_id=tname, model=model, provider=provider,
                                epoch=ts, tags=[ctx],
                                sub="tool_call: " + ", ".join(clip(x,100) for x in names)))
-            elif rc:
-                out.append(row("hermes", sid, i, "assistant", ist(ts), "reasoning", reasoning=rc,
-                               model=model, provider=provider, epoch=ts, tags=[ctx]))
-            elif api_content:
-                out.append(row("hermes", sid, i, "assistant", ist(ts), "empty", model=model, provider=provider,
-                               epoch=ts, tags=[ctx],
-                               unrecovered=[f"api_content present: {str(api_content)[:40]!r}"]))
-            else:
-                out.append(row("hermes", sid, i, "assistant", ist(ts), "empty", model=model, provider=provider,
-                               epoch=ts, tags=[ctx],
-                               unrecovered=["content empty; no tool_calls/reasoning/api_content"]))
-        elif role == "system":
-            # a system message is NOT the human's message
-            out.append(row("hermes", sid, i, "system", ist(ts), "message", content=content,
+                names = []
+        elif names:
+            out.append(row("hermes", sid, i, "assistant", ist(ts), "tool_call", reasoning=rc,
+                           content=_verbatim(tcs),
+                           tool_names=names, tool_call_id=tname, model=model, provider=provider,
+                           epoch=ts, tags=[ctx],
+                           sub="tool_call: " + ", ".join(clip(x,100) for x in names)))
+        elif rc:
+            out.append(row("hermes", sid, i, "assistant", ist(ts), "reasoning", reasoning=rc,
                            model=model, provider=provider, epoch=ts, tags=[ctx]))
-        else:  # user
-            out.append(row("hermes", sid, i, "user", ist(ts), "message", content=content,
-                           model=model, provider=provider, epoch=ts, tags=[ctx]))
+        elif api_content:
+            out.append(row("hermes", sid, i, "assistant", ist(ts), "empty", model=model, provider=provider,
+                           epoch=ts, tags=[ctx],
+                           unrecovered=[f"api_content present: {str(api_content)[:40]!r}"]))
+        else:
+            out.append(row("hermes", sid, i, "assistant", ist(ts), "empty", model=model, provider=provider,
+                           epoch=ts, tags=[ctx],
+                           unrecovered=["content empty; no tool_calls/reasoning/api_content"]))
+    elif role == "system":
+        # a system message is NOT the human's message
+        out.append(row("hermes", sid, i, "system", ist(ts), "message", content=content,
+                       model=model, provider=provider, epoch=ts, tags=[ctx]))
+    else:  # user
+        out.append(row("hermes", sid, i, "user", ist(ts), "message", content=content,
+                       model=model, provider=provider, epoch=ts, tags=[ctx]))
     return out
+
+
+_HERMES_COLS = ("role, timestamp, content, reasoning_content, tool_calls, "
+                "api_content, finish_reason, tool_name, effect_disposition, "
+                "compacted, active, _compressed_summary")
+
+
+def _hermes_model(sid):
+    db = ro(HB)
+    r = db.execute("select model, billing_provider from sessions where id=?", (sid,)).fetchone()
+    return (r or (None, None))
+
+
+def _hermes_iter(sid, info=None):
+    """Yield every row of a hermes session, one message at a time.
+
+    A generator so a counting pass (--peek) never holds the session: the
+    caller can tally each row and drop it.
+    """
+    db = ro(HB)
+    model, provider = _hermes_model(sid)
+    if info is not None:
+        info.update(harness="hermes", source=sid, model=model, provider=provider)
+    for i, rec in enumerate(db.execute(
+            "select " + _HERMES_COLS + " from messages "
+            "where session_id=? and role!='session_meta' order by timestamp", (sid,))):
+        for r in _hermes_msg_rows(sid, i, rec, model, provider):
+            yield r
+
+
+def _hermes_rows(sid):
+    return list(_hermes_iter(sid))
+
+
+def _hermes_window(sid, offset=0, limit=None, want=None):
+    """Read PART of a hermes session, rows shaped exactly like _hermes_rows.
+
+    limit=N  -> messages [offset, offset+N)                    (chunk read)
+    want=N   -> newest messages, backwards, until N rows exist  (tail read)
+    """
+    db = ro(HB)
+    model, provider = _hermes_model(sid)
+    out = []
+    if want is not None:
+        # Global message index for seq: a tail read starts at the END, but
+        # seq must still mean "position in the session", not "position in
+        # the window".
+        total = db.execute("select count(*) from messages where session_id=? "
+                           "and role!='session_meta'", (sid,)).fetchone()[0]
+        back = []
+        off = 0
+        # see _oc_window: small pages, streamed, so one page cannot re-inflate
+        # the whole session on the way to the last five rows.
+        batch = max(4, min(16, want))
+        got = 0
+        while got < want:
+            seen = 0
+            for rec in db.execute(
+                    "select " + _HERMES_COLS + " from messages where session_id=? "
+                    "and role!='session_meta' order by timestamp desc, rowid desc "
+                    "limit ? offset ?", (sid, batch, off)):
+                i = total - off - 1 - seen       # descending page: newest first
+                seen += 1
+                rr = _hermes_msg_rows(sid, i, rec, model, provider)
+                rr.reverse()
+                back.extend(rr)
+                got += len(rr)
+                if got >= want:
+                    break
+            off += seen
+            if seen < batch or got >= want:
+                break
+        out = list(reversed(back))
+        if len(out) > want:
+            out = out[-want:]
+    else:
+        if limit is None:
+            limit = -1
+        for k, rec in enumerate(db.execute(
+                "select " + _HERMES_COLS + " from messages where session_id=? "
+                "and role!='session_meta' order by timestamp limit ? offset ?",
+                (sid, limit, offset))):
+            out.extend(_hermes_msg_rows(sid, offset + k, rec, model, provider))
+    return out, {"harness": "hermes", "source": sid, "model": model, "provider": provider}
+
+
+def _hermes_chunk_index(sid):
+    """(timestamp, raw bytes) per message, in session order -- no content."""
+    db = ro(HB)
+    return db.execute(
+        "select timestamp, length(coalesce(content,''))"
+        " + length(coalesce(reasoning_content,''))"
+        " + length(coalesce(tool_calls,''))"
+        " + length(coalesce(api_content,''))"
+        " from messages where session_id=? and role!='session_meta' "
+        "order by timestamp", (sid,)).fetchall()
+
+
 # ---------- OPENCODE adapter ----------
 # Two schemas live in the same sqlite file:
 #   v1 (legacy)  : session / message / part   -- parts are separate rows
@@ -893,124 +1100,284 @@ def opencode_search(term):
                 found = True
     if not found: print("(no matches)", file=sys.stderr)
 
-def _opencode_load(sid):
+def _oc_model_for(db, sid, schema):
+    """Model string for one session, without loading its messages."""
+    tbl = "session_v2" if schema == "v2" else "session"
+    try:
+        r = db.execute(f"select model from {tbl} where id=?", (sid,)).fetchone()
+    except sqlite3.Error:
+        r = None
+    return _oc_modelstr(r and r[0])
+
+
+def _oc_v2_plist(md):
+    """The parts of one v2 message, whatever shape opencode wrote them in."""
+    content = md.get("content")
+    if isinstance(content, list):
+        return [p for p in content if isinstance(p, dict)]
+    if isinstance(content, str) and content.strip():
+        return [{"type": "text", "text": content}]
+    if isinstance(md.get("text"), str) and md.get("text").strip():
+        return [{"type": "text", "text": md["text"]}]
+    return []
+
+
+def _oc_v2_part_fill(db, mid):
+    """Parts for a message that kept none inline (forward-compat: a future
+    opencode may move parts to session_part). Empty list on any problem."""
+    try:
+        return [json.loads(d) for (d,) in db.execute(
+            "select data from session_part where message_id=? order by ordinal asc",
+            (mid,))]
+    except Exception:
+        return []
+
+
+def _oc_part_rows(sid, seq, role, ts, epoch, plist, model, provider, skipped):
+    """Expand ONE opencode message's parts into normalized rows -> (rows, seq).
+
+    The single place that knows the part shapes, shared by the full load, the
+    tail read and the chunk read. Three copies of this loop is how the v1
+    `tool=`/`state.output` and v2 `name`/`state.content` difference shipped
+    half-fixed twice.
+    """
+    out = []
+    tstr = ist(epoch)
+    for p in plist:
+        pt = p.get("type")
+        if pt in ("step-start", "step-finish", "compaction", "agent"):
+            skipped[pt] += 1; continue
+        if pt == "reasoning":
+            out.append(row("opencode", sid, seq, role, tstr, "reasoning", reasoning=p.get("text"),
+                           model=model, provider=provider, epoch=epoch,
+                           sub=f"[thinking: {len(p.get('text') or '')} chars CoT]")); seq += 1
+        elif pt == "text":
+            txt = (p.get("text") or "").strip()
+            if txt:
+                out.append(row("opencode", sid, seq, role, tstr, "message", content=txt,
+                               model=model, provider=provider, epoch=epoch)); seq += 1
+        elif pt == "tool":
+            st = p.get("state") or {}
+            # v1 part: tool=<name>, state.output=<text>.  v2 part (opencode >=1.19):
+            # name=<name>, state.content=[{type:text,text:...}] blocks.
+            nm = p.get("tool") or p.get("name") or "?"
+            is_err = st.get("status") in ("error", "failed", "cancelled")
+            out.append(row("opencode", sid, seq, role, tstr, "tool_call", content=_verbatim(st.get("input")),
+                           tool_names=[nm],
+                           tool_call_id=p.get("callID") or p.get("id"), is_error=is_err, model=model,
+                           provider=provider, epoch=epoch,
+                           sub=f"tool_call: {nm} | status={st.get('status','?')}")); seq += 1
+            outv = st.get("output")
+            if isinstance(outv, dict): outv = outv.get("output")
+            if not outv:
+                blocks = st.get("content")
+                if isinstance(blocks, list):
+                    texts = [b.get("text") for b in blocks
+                             if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+                    if texts: outv = "".join(texts)
+                elif isinstance(blocks, str):
+                    outv = blocks
+            if outv:
+                out.append(row("opencode", sid, seq, "tool", tstr, "tool_output", content=str(outv),
+                               model=model, provider=provider, epoch=epoch)); seq += 1
+        elif pt == "patch":
+            out.append(row("opencode", sid, seq, role, tstr, "attachment", model=model, provider=provider,
+                           epoch=epoch, attachments=[{"type":"patch","files":len(p.get("files") or [])}],
+                           content=f"[patch: {len(p.get('files') or [])} file(s), hash {clip(p.get('hash'),16)}]")); seq += 1
+        elif pt == "file":
+            out.append(row("opencode", sid, seq, role, tstr, "attachment", model=model, provider=provider,
+                           epoch=epoch,
+                           attachments=[{"type":"file","name":p.get("filename") or "",
+                                         "mime":p.get("mime") or "", "url":p.get("url","")}],
+                           content=f"[file: {p.get('filename') or '?'} ({p.get('mime','')})]")); seq += 1
+        else:
+            skipped[pt] += 1
+    return out, seq
+
+
+def _oc_iter(sid, info=None):
+    """Yield every row of an opencode session, one message at a time.
+
+    `_opencode_load` is just list(_oc_iter(...)); `--peek` walks the same
+    generator and tallies as it goes, so a 34 MB session costs one message at
+    a time instead of a full row graph. `info`, if given, is filled with the
+    model/provider and the part-skip notes as iteration proceeds (a generator
+    cannot return a value, and callers need both).
+    """
+    info = {} if info is None else info
     db = ro(ODB)
     t = _oc_tables(db)
     schema = _oc_schema_of(db, sid)
-    msgs = []      # (message_id, time_ms, role, [parts])
     model = "?"
+    seq = 0
+    emitted = 0
+    skipped = collections.defaultdict(int)
+
+    def finish():
+        info.setdefault("model", model)
+        info.setdefault("provider", _infer_provider(model))
+        info.setdefault("source", sid)
+        if schema == "v2":
+            info.setdefault("schema", "v2")
+        for k, v in skipped.items():
+            info.setdefault("unrecovered", []).append(
+                f"{v} {k} parts skipped (no conversational text)")
+
     if schema == "v2" and t["v2msg"]:
         # opencode >= 1.19: registry = session_v2, messages = session_message, and every
         # message carries its role + its parts INLINE in data.content.
-        v2rows = db.execute("select id, type, seq, time_created, data from session_message "
-                            "where session_id=? order by seq asc, time_created asc", (sid,)).fetchall()
-        for mid, mtype, mseq, ts, mdata in v2rows:
+        model = _oc_model_for(db, sid, "v2")
+        # iterate the cursor: fetchall() held every raw blob in one list on top
+        # of the parsed parts -- a second full copy of the session for nothing.
+        for mid, mtype, mseq, ts, mdata in db.execute(
+                "select id, type, seq, time_created, data from session_message "
+                "where session_id=? order by seq asc, time_created asc", (sid,)):
             try: md = json.loads(mdata or "{}")
             except Exception: md = {}
+            del mdata
             role = mtype if mtype in ("user","assistant","system") else (md.get("role") or mtype or "?")
-            content = md.get("content")
-            if isinstance(content, list):
-                plist = [p for p in content if isinstance(p, dict)]
-            elif isinstance(content, str) and content.strip():
-                plist = [{"type": "text", "text": content}]
-            elif isinstance(md.get("text"), str) and md.get("text").strip():
-                plist = [{"type": "text", "text": md["text"]}]
-            else:
-                plist = []
-            msgs.append((mid, ts, role, plist))
-        if t["v2part"]:
-            # a future opencode may move parts into session_part -- use them only to fill
-            # gaps, never to override the inline copies.
-            try:
-                rows = db.execute("select message_id, ordinal, data from session_part "
-                                  "where session_id=? order by message_id, ordinal asc", (sid,)).fetchall()
-                bym = {}
-                for mid, ordv, pdata in rows:
-                    try: bym.setdefault(mid, []).append(json.loads(pdata))
-                    except Exception: pass
-                if bym:
-                    msgs = [(mid, ts, role, (plist if plist else bym.get(mid, []))) for mid, ts, role, plist in msgs]
-            except Exception:
-                pass
-        mrow = db.execute("select model from session_v2 where id=?", (sid,)).fetchone()
-        model = _oc_modelstr(mrow and mrow[0])
-    if not msgs:
+            plist = _oc_v2_plist(md)
+            if not plist and t["v2part"]:
+                plist = _oc_v2_part_fill(db, mid)
+            rr, seq = _oc_part_rows(sid, seq, role, ts, (ts or 0) / 1000.0, plist,
+                                    model, _infer_provider(model), skipped)
+            for r in rr:
+                emitted += 1
+                yield r
+        if emitted == 0 and not db.execute(
+                "select 1 from session_message where session_id=? limit 1",
+                (sid,)).fetchone():
+            finish()
+            info["note"] = "NOT FOUND (no messages)"
+            return
+    if emitted == 0:
         # v1: message = metadata row, part = one content row
         v1rows = db.execute("SELECT id, time_created, data FROM message WHERE session_id=? "
                             "ORDER BY time_created ASC", (sid,)).fetchall()
         if not v1rows:
-            return [], {"source": sid, "harness": "opencode", "note": "NOT FOUND (no messages)"}
+            finish()
+            info["note"] = "NOT FOUND (no messages)"
+            return
+        model = _oc_model_for(db, sid, "v1")
         pids = [m[0] for m in v1rows]
         parts = {}
         if pids and t["v1part"]:
             q = ("select message_id, data from part where message_id in (%s) "
                  "order by message_id, time_created ASC") % ",".join("?"*len(pids))
-            for mid, pdata in db.execute(q, pids).fetchall():
+            for mid, pdata in db.execute(q, pids):
                 try: parts.setdefault(mid, []).append(json.loads(pdata))
                 except Exception: pass
         for mid, ts, mdata in v1rows:
             try: md = json.loads(mdata or "{}")
             except Exception: md = {}
-            msgs.append((mid, ts, md.get("role", "?"), parts.get(mid, [])))
-        mrow = db.execute("select model from session where id=?", (sid,)).fetchone()
-        model = _oc_modelstr(mrow and mrow[0])
-    info = {"model": model, "provider": _infer_provider(model), "source": sid}
-    if schema == "v2": info["schema"] = "v2"
-    out = []; seq = 0; skipped = collections.defaultdict(int)
-    for mid, ts, role, plist in msgs:
-        epoch = (ts or 0) / 1000.0; t = ist(epoch)
-        for p in plist:
-            pt = p.get("type")
-            if pt in ("step-start", "step-finish", "compaction", "agent"):
-                skipped[pt] += 1; continue
-            if pt == "reasoning":
-                out.append(row("opencode", sid, seq, role, t, "reasoning", reasoning=p.get("text"),
-                               model=model, provider=info["provider"], epoch=epoch,
-                               sub=f"[thinking: {len(p.get('text') or '')} chars CoT]")); seq += 1
-            elif pt == "text":
-                txt = (p.get("text") or "").strip()
-                if txt:
-                    out.append(row("opencode", sid, seq, role, t, "message", content=txt,
-                                   model=model, provider=info["provider"], epoch=epoch)); seq += 1
-            elif pt == "tool":
-                st = p.get("state") or {}
-                # v1 part: tool=<name>, state.output=<text>.  v2 part (opencode >=1.19):
-                # name=<name>, state.content=[{type:text,text:...}] blocks.
-                nm = p.get("tool") or p.get("name") or "?"
-                is_err = st.get("status") in ("error", "failed", "cancelled")
-                out.append(row("opencode", sid, seq, role, t, "tool_call", content=_verbatim(st.get("input")),
-                               tool_names=[nm],
-                               tool_call_id=p.get("callID") or p.get("id"), is_error=is_err, model=model,
-                               provider=info["provider"], epoch=epoch,
-                               sub=f"tool_call: {nm} | status={st.get('status','?')}")); seq += 1
-                outv = st.get("output")
-                if isinstance(outv, dict): outv = outv.get("output")
-                if not outv:
-                    blocks = st.get("content")
-                    if isinstance(blocks, list):
-                        texts = [b.get("text") for b in blocks
-                                 if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
-                        if texts: outv = "".join(texts)
-                    elif isinstance(blocks, str):
-                        outv = blocks
-                if outv:
-                    out.append(row("opencode", sid, seq, "tool", t, "tool_output", content=str(outv),
-                                   model=model, provider=info["provider"], epoch=epoch)); seq += 1
-            elif pt == "patch":
-                out.append(row("opencode", sid, seq, role, t, "attachment", model=model, provider=info["provider"],
-                               epoch=epoch, attachments=[{"type":"patch","files":len(p.get("files") or [])}],
-                               content=f"[patch: {len(p.get('files') or [])} file(s), hash {clip(p.get('hash'),16)}]")); seq += 1
-            elif pt == "file":
-                out.append(row("opencode", sid, seq, role, t, "attachment", model=model, provider=info["provider"],
-                               epoch=epoch,
-                               attachments=[{"type":"file","name":p.get("filename") or "",
-                                             "mime":p.get("mime") or "", "url":p.get("url","")}],
-                               content=f"[file: {p.get('filename') or '?'} ({p.get('mime','')})]")); seq += 1
-            else:
-                skipped[pt] += 1
+            rr, seq = _oc_part_rows(sid, seq, md.get("role", "?"), ts, (ts or 0) / 1000.0,
+                                    parts.get(mid, []), model, _infer_provider(model), skipped)
+            for r in rr:
+                yield r
+    finish()
+
+
+def _opencode_load(sid):
+    """The whole session as a list -- every existing caller's shape."""
+    info = {}
+    return list(_oc_iter(sid, info)), info
+
+
+def _oc_window(sid, offset=0, limit=None, want=None):
+    """Read PART of an opencode session. Returns (rows, info), or None when the
+    session is on the legacy schema (where the caller falls back to a full load).
+
+    limit=N  -> messages [offset, offset+N)             (a chunk read)
+    want=N   -> newest messages, backwards, until N rows exist (a tail read)
+
+    Only the v2 layout -- the one that grows to tens of MB -- is windowed. Both
+    modes expand through _oc_part_rows, so the rows are identical to what a
+    full load would produce for those messages.
+    """
+    db = ro(ODB)
+    t = _oc_tables(db)
+    schema = _oc_schema_of(db, sid)
+    if schema != "v2" or not t["v2msg"]:
+        return None
+    model = _oc_model_for(db, sid, "v2")
+    provider = _infer_provider(model)
+    skipped = collections.defaultdict(int)
+
+    def expand(mid, mtype, ts, mdata, seq):
+        try: md = json.loads(mdata or "{}")
+        except Exception: md = {}
+        role = mtype if mtype in ("user","assistant","system") else (md.get("role") or mtype or "?")
+        plist = _oc_v2_plist(md)
+        if not plist and t["v2part"]:
+            plist = _oc_v2_part_fill(db, mid)
+        return _oc_part_rows(sid, seq, role, ts, (ts or 0) / 1000.0, plist,
+                             model, provider, skipped)
+
+    out = []
+    if want is not None:
+        # Walk backwards in batches, prepending each message's rows REVERSED,
+        # so the accumulation reads newest row first and stops as soon as the
+        # requested rows are in hand. A session with 2 600 messages never gets
+        # parsed past the handful that hold its last five rows.
+        back = []          # newest-first rows
+        off = 0
+        # Small pages, cursor (not fetchall): a page of 64 messages can be most
+        # of the session's bytes, and fetching it whole re-created the memory
+        # spike this path exists to avoid. `--tail 40` peaked at 118 MB before
+        # this because the page, not the rows, was the problem.
+        batch = max(4, min(16, want))
+        got = 0
+        while got < want:
+            seen = 0
+            for mid, mtype, mseq, ts, mdata in db.execute(
+                    "select id, type, seq, time_created, data from session_message "
+                    "where session_id=? order by seq desc, time_created desc limit ? offset ?",
+                    (sid, batch, off)):
+                seen += 1
+                rr, _ = expand(mid, mtype, ts, mdata, 0)
+                rr.reverse()
+                back.extend(rr)
+                got += len(rr)
+                if got >= want:
+                    break          # enough rows: stop PARSING, not just using
+            off += seen
+            if seen < batch or got >= want:
+                break
+        out = list(reversed(back))
+        if len(out) > want:
+            out = out[-want:]
+    else:
+        if limit is None:
+            limit = -1
+        seq = 0
+        for mid, mtype, mseq, ts, mdata in db.execute(
+                "select id, type, seq, time_created, data from session_message "
+                "where session_id=? order by seq asc, time_created asc limit ? offset ?",
+                (sid, limit, offset)):
+            rr, seq = expand(mid, mtype, ts, mdata, seq)
+            out.extend(rr)
+    info = {"model": model, "provider": provider, "source": sid, "schema": "v2"}
     for k, v in skipped.items():
         info.setdefault("unrecovered", []).append(f"{v} {k} parts skipped (no conversational text)")
     return out, info
+
+
+def _oc_chunk_index(sid):
+    """(seq, time_created, raw bytes) for every v2 message, in order.
+
+    One indexed pass over the message rows's LENGTH() -- no JSON is parsed and
+    no content is materialized, so this is the cheap way to learn the shape of
+    a session that is too big to load.
+    """
+    db = ro(ODB)
+    t = _oc_tables(db)
+    if _oc_schema_of(db, sid) != "v2" or not t["v2msg"]:
+        return None
+    return db.execute(
+        "select seq, time_created, length(data) from session_message "
+        "where session_id=? order by seq asc, time_created asc", (sid,)).fetchall()
+
+
 # ---------- CLINE adapter ----------
 
 def cline_list(n):
@@ -2734,23 +3101,62 @@ def _get_rows(tool, sid):
     return rows, info
 
 def _peek(tool, sid):
-    rows, info = _get_rows(tool, sid)
-    # --peek prints content excerpts, so it must redact like every other
-    # path. It used to print raw text: --search and --peek were the two
-    # paths that bypassed the redaction layer entirely.
-    rows = _redact_rows(rows)
-    c = counts(rows)
+    """Session health, model, counts, fidelity gaps, first user message.
+
+    For hermes and opencode this streams: rows are tallied and dropped, never
+    collected. That is the whole point of the verb -- it reports on a session,
+    it does not print it -- and it used to cost the same as --jsonl because it
+    built every row first.
+    """
+    info = {}
+    acc = None
+    if tool in ("hermes", "opencode"):
+        try:
+            if tool == "opencode":
+                it = _oc_iter(sid, info)
+            else:
+                # same info shape as _get_rows: the session row is the
+                # authority for model/provider/source, the id is the fallback.
+                info = {"harness": "hermes", "source": sid}
+                info.update(hermes_meta(sid) or {})
+                it = _hermes_iter(sid)
+            acc = _StreamStats()
+            for r in it:
+                acc.add(r)
+        except sqlite3.Error:
+            acc = None
+    if acc is None:
+        rows, info = _get_rows(tool, sid)
+        # --peek prints content excerpts, so it must redact like every other
+        # path. It used to print raw text: --search and --peek were the two
+        # paths that bypassed the redaction layer entirely.
+        rows = _redact_rows(rows)
+        acc = _StreamStats()
+        for r in rows:
+            acc.add(r)
+        first_user = acc.first_user
+    else:
+        # Only the excerpt is printed, so only the excerpt needs redacting.
+        # (Counting secrets in rows that are never shown under-reports what
+        # the output contains in the other direction.)
+        first_user = acc.first_user
+        if first_user:
+            fake = {"content": first_user}
+            for kind, n in safety_redact_row(fake, True).items():
+                _REDACT_COUNTS[kind] = _REDACT_COUNTS.get(kind, 0) + n
+            first_user = fake["content"]
+    c = acc.c
+    fr = acc.fidelity()
     print(f"## peek {sid} | harness: {info.get('harness', tool)}")
     for k in ("model", "provider", "source", "start", "end", "usage", "note", "fidelity_note"):
         if info.get(k): print(f"{k:12}: {info[k]}")
-    if rows:
-        print(f"range:        {rows[0]['ts']} -> {rows[-1]['ts']}")
+    if acc.n:
+        print(f"range:        {acc.first_ts} -> {acc.last_ts}")
     print(f"msgs:         {c['msgs']}  (u:{c['u']} a-ok:{c['a_ok']} a-tool:{c['a_tool']} "
           f"tool-out:{c['tool']} reasoning:{c['reasoning']} d:{c['d']} empty:{c['empty']} "
           f"lifecycle:{c['lifecycle']} errors:{c['error']} lost:{c['a_lost']})")
     print(f"content chars: ~{c['words']}")
-    fr = fidelity_report(rows)
-    if not rows:
+    if not acc.n:
         # no rows at all is NOT a complete parse -- it is a session that
         # does not exist (or one that matched no filters)
         fr = dict(fr)
@@ -2762,7 +3168,7 @@ def _peek(tool, sid):
         print(f"fidelity:       {'complete' if fr['complete'] else 'gaps reported'}")
         for u in fr["unrecovered"]: print(f"    - {u}")
     else:
-        print(f"fidelity:       complete (no gaps)")
+        print("fidelity:       complete (no gaps)")
     ctx = fr.get("context") or {}
     if any(ctx.values()):
         print(f"context:      live={ctx.get('live', 0)} "
@@ -2772,9 +3178,8 @@ def _peek(tool, sid):
             print("               (compacted rows were superseded by a context")
             print("                compaction -- content is retained, but the model")
             print("                no longer sees it. --context live|compacted)")
-    if rows:
-        fu = clip(next((r["content"] for r in rows if r["role"] == "user" and r["content"]), ''), 120)
-        print(f"first user:   {fu or '(none)'}")
+    if acc.n:
+        print(f"first user:   {clip(first_user or '', 120) or '(none)'}")
     print("next: --transcript/--md/--jsonl/--json ID | --clip N | --no-tools | --role/--kind/--model/--provider/--errors")
 
 def _redact_rows(rows):
@@ -2860,7 +3265,271 @@ def _load_rows(tool, sid, filt):
         _notice(f"fidelity {sid}: {u}")
     return rows, info
 
+def _clip_to_budget(rows, limit):
+    """Clip OVERSIZED ROWS to `limit` chars. Does not drop rows.
+
+    --tail N means "the last N rows", so the character budget must not quietly
+    change WHICH rows those are (the old path trimmed the row set to the last
+    `limit` chars and then took N, which made N mean something else). It does
+    still need to stop one 3 MB tool result from being printed whole.
+    """
+    if not limit or limit <= 0:
+        return rows
+    out = []
+    for r in rows:
+        body = r["content"] or ""
+        if len(body) > limit:
+            r = dict(r)
+            r["content"] = body[:limit]
+            r["sub"] = ((r.get("sub") or "") +
+                        f" [clipped: {len(body) - limit} of {len(body)} chars omitted, "
+                        f"budget {limit}]").strip()
+        out.append(r)
+    return out
+
+
+def _tail_fast(tool, sid, n, budget, clipn):
+    """Print the last N rows WITHOUT loading the session. True if it ran.
+
+    Both readers below walk messages from the newest backwards and stop as
+    soon as N rows exist, so cost is set by N, not by the session. That is the
+    difference between `--tail 5` on a 34 MB session costing 118 MB and
+    costing one page of rows. File-based harnesses (cline/codex/agy/omp/pi)
+    store their transcript in one file per session and have no row window;
+    they keep the full-load path, which is correct for them.
+    """
+    try:
+        if tool == "hermes":
+            rows, info = _hermes_window(sid, want=n)
+        elif tool == "opencode":
+            w = _oc_window(sid, want=n)
+            if w is None:
+                return False
+            rows, info = w
+        else:
+            return False
+    except sqlite3.Error:
+        return False            # fall back: the normal path reports the real error
+    if not rows:
+        return False            # NOT FOUND (or empty): let the full path say so
+    rows = _redact_rows(rows)
+    rows = _clip_to_budget(rows, budget)
+    c = counts(rows)
+    # Say what this view is. The counts above describe THESE rows; the old
+    # path reported counts for the last `budget` chars of the session, which
+    # looked like session totals and were not.
+    _notice(f"tail: read the last {len(rows)} row(s) directly from storage "
+            f"(the session body was not loaded; `--peek` has session-wide counts)")
+    print_tail(rows, sid, tool, c, n=n, clipn=clipn)
+    return True
+
+
+# ---------- chunked reading ----------
+# A chunk is a contiguous MESSAGE range (never a split message: its parts
+# belong to it), balanced by raw bytes so each chunk costs about the same.
+# `--chunks` shows the map without loading content; `--chunk` loads exactly one
+# slice. A consumer with a small context asks for more chunks, a big one for
+# fewer -- the tool does not guess which model is reading.
+
+def _chunk_weights(tool, sid):
+    """[(key, epoch_s, raw bytes)] per message in session order, or None."""
+    if tool == "opencode":
+        idx = _oc_chunk_index(sid)
+        if not idx:
+            return None
+        return [(k, (ts or 0) / 1000.0, w or 0) for k, ts, w in idx]
+    if tool == "hermes":
+        idx = _hermes_chunk_index(sid)
+        if not idx:
+            return None
+        return [(k, k or 0, w or 0) for k, w in idx]
+    return None
+
+
+def _plan_from_weights(w, n):
+    """Split [(key, epoch, bytes)] into n near-equal contiguous groups.
+
+    Boundaries land on the first message whose cumulative weight crosses
+    k/n of the total, so a chunk is never empty and never splits a message --
+    which is why a single enormous message can force FEWER chunks than asked
+    (and the caller reports the real count).
+    """
+    n = max(1, min(int(n or 1), len(w)))
+    total = sum(x[2] for x in w) or len(w)
+    bounds = [0]
+    acc = 0
+    for i, (_k, _e, b) in enumerate(w[:-1]):
+        acc += b
+        while len(bounds) < n and acc >= len(bounds) * (total / n):
+            if i + 1 > bounds[-1]:
+                bounds.append(i + 1)
+            else:
+                break
+    bounds.append(len(w))
+    plan = []
+    for a, b in zip(bounds, bounds[1:]):
+        if b <= a:
+            continue
+        seg = w[a:b]
+        plan.append({"off": a, "cnt": b - a, "bytes": sum(x[2] for x in seg),
+                     "start": seg[0][1], "end": seg[-1][1]})
+    for i, p in enumerate(plan, 1):
+        p["i"] = i
+    plan_n = len(plan)
+    for p in plan:
+        p["n"] = plan_n
+    return plan, total
+
+
+def _session_chunks(tool, sid, n_req=None, chunk_size=None):
+    """(plan, total_bytes, unit, rows_or_None) for a chunked read.
+
+    Windowed harnesses are planned from message lengths in SQL, so planning a
+    34 MB session touches no content. File-based harnesses have no per-message
+    index, so they fall back to planning over the loaded rows (the size gate
+    applies there -- that is the honest answer, not a silent full load).
+    """
+    w = _chunk_weights(tool, sid)
+    if w is not None:
+        total = sum(x[2] for x in w)
+        n = n_req or max(1, -(-total // max(1, chunk_size or total)))
+        plan, _t = _plan_from_weights(w, n)
+        return plan, total, "messages", None
+    rows, info = _get_rows(tool, sid)
+    weights = [(i, r.get("epoch") or 0, len(r["content"] or "")) for i, r in enumerate(rows)]
+    total = sum(x[2] for x in weights) or len(weights)
+    n = n_req or max(1, -(-int(total) // max(1, chunk_size or int(total))))
+    plan, _t = _plan_from_weights(weights, n)
+    return plan, total, "rows", (rows, info)
+
+
+def _human_mb(n):
+    return f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{n / 1e3:.0f} kB"
+
+
+def _print_chunk_map(tool, sid, plan, total, unit, n):
+    items = plan[-1]["off"] + plan[-1]["cnt"] if plan else 0
+    asked = f"{len(plan)} chunk(s)" + (f" of {n} asked" if n and n != len(plan) else "")
+    print(f"## CHUNKS {sid} | harness={tool} | {asked} | {items} {unit} | "
+          f"{_human_mb(total)} raw")
+    print(f"    #  {'msgs':<13} {'from -> to':<31} {'raw':>8}  read it with")
+    for p in plan:
+        rng = f"{p['off']}-{p['off'] + p['cnt'] - 1}"
+        when = f"{ist(p['start'])} -> {ist(p['end'])}" if p["start"] else "-"
+        print(f"  {p['i']:>3}  {rng:<13} {when:<31} {_human_mb(p['bytes']):>8}  "
+              f"stm {tool} --chunk {sid} {p['i']}/{len(plan)}")
+    print("\n# read them in order; each chunk is self-contained and says what comes next")
+
+
+def _print_one_chunk(tool, sid, rows, p, unit, items, clipn):
+    c = counts(rows)
+    print(f"## CHUNK {p['i']}/{p['n']} {sid} | harness={tool} | "
+          f"{unit} {p['off']}-{p['off'] + p['cnt'] - 1} of {items} | "
+          f"{_human_mb(p['bytes'])} raw | {len(rows)} rows "
+          f"(u:{c['u']} a-ok:{c['a_ok']} a-tool:{c['a_tool']} "
+          f"tool-out:{c['tool']} reasoning:{c['reasoning']})")
+    if _FENCE:
+        print(safety_fence_header("replayed session chunk"))
+        print()
+    _emit_text(rows, clipn)
+    if _FENCE:
+        print()
+        print(safety_fence_footer())
+    if p["i"] < p["n"]:
+        print(f"\n## END CHUNK {p['i']}/{p['n']} -- next: "
+              f"stm {tool} --chunk {sid} {p['i'] + 1}/{p['n']}")
+    else:
+        print(f"\n## END CHUNK {p['i']}/{p['n']} -- last chunk")
+
+
+def _do_chunks(a, filt):
+    """--chunks (map) and --chunk (one slice)."""
+    listing = bool(a.chunks)
+    args = list(a.chunks or a.chunk or [])
+    if not args:
+        print("error: --chunk needs <id> [I/N]", file=sys.stderr); sys.exit(2)
+    if filt.active():
+        print("error: chunking reads whole messages, so it does not combine with "
+              "row filters (--role/--kind/--contains/...).\n"
+              "       read the chunk, then filter what you need.", file=sys.stderr)
+        sys.exit(2)
+    if a.md or a.jsonl or a.json or a.export:
+        print("error: --chunk prints a transcript; --md/--jsonl/--json/--export "
+              "do not combine with it.", file=sys.stderr)
+        sys.exit(2)
+    h, sid = _resolve_session(a.harness, args[0], load=False)
+    spec = args[1] if len(args) > 1 else None
+    idx = None
+    n_req = None
+    if listing:
+        try:
+            n_req = int(spec) if spec else 8
+        except ValueError:
+            print(f"error: --chunks needs a number, got {spec!r}", file=sys.stderr); sys.exit(2)
+    else:
+        if not spec:
+            print("error: --chunk needs I/N (or I with --chunk-size)", file=sys.stderr); sys.exit(2)
+        if "/" in spec:
+            try:
+                i_s, n_s = spec.split("/", 1)
+                idx, n_req = int(i_s), int(n_s)
+            except ValueError:
+                print(f"error: chunk spec must be I/N, got {spec!r}", file=sys.stderr); sys.exit(2)
+        else:
+            try:
+                idx = int(spec)
+            except ValueError:
+                print(f"error: chunk spec must be I/N, got {spec!r}", file=sys.stderr); sys.exit(2)
+        if n_req is None and not a.chunk_size:
+            print("error: --chunk I needs a total: pass I/N or --chunk-size BYTES",
+                  file=sys.stderr); sys.exit(2)
+        if idx is None or idx < 1:
+            print("error: chunk numbers start at 1", file=sys.stderr); sys.exit(2)
+    plan, total, unit, loaded = _session_chunks(h, sid, n_req, a.chunk_size)
+    if not plan:
+        print(f"no rows for {h}/{sid}", file=sys.stderr); sys.exit(2)
+    if listing:
+        _print_chunk_map(h, sid, plan, total, unit, n_req or len(plan))
+        return
+    if idx > len(plan):
+        print(f"error: chunk {idx} does not exist -- this session has {len(plan)} chunk(s)",
+              file=sys.stderr); sys.exit(2)
+    p = plan[idx - 1]
+    # One chunk can still be too big to hold: say so instead of loading it.
+    if _MAX_SESSION_MB and p["bytes"] > _MAX_SESSION_MB * 1024 * 1024:
+        raise _SessionTooLarge(h, sid, p["bytes"],
+                               what=f"chunk {p['i']}/{p['n']}")
+    if loaded is not None:
+        rows, info = loaded
+        rows = rows[p["off"]:p["off"] + p["cnt"]]
+    elif h == "opencode":
+        w = _oc_window(sid, offset=p["off"], limit=p["cnt"])
+        if w is None:
+            print("error: this opencode session is on the legacy schema; "
+                  "chunking needs the v2 layout", file=sys.stderr); sys.exit(3)
+        rows, info = w
+    else:
+        rows, info = _hermes_window(sid, offset=p["off"], limit=p["cnt"])
+    rows = _redact_rows(rows)
+    budget = getattr(a, "budget", None)
+    if budget is None:
+        budget = _BUDGET
+    rows = _clip_to_budget(rows, budget)
+    items = plan[-1]["off"] + plan[-1]["cnt"]
+    _print_one_chunk(h, sid, rows, p, unit, items, getattr(a, "clip", None))
+
+
 def _render(tool, sid, action, a, filt):
+    if action == "tail" and not filt.active():
+        n = int(a.tail[1]) if len(a.tail) > 1 else 5
+        if n and n > 0:
+            budget = getattr(a, "budget", None)
+            if budget is None:
+                budget = _BUDGET
+            if budget is not None and budget <= 0:
+                budget = None
+            if _tail_fast(tool, sid, n, budget, getattr(a, "clip", None)):
+                return
     rows, info = _load_rows(tool, sid, filt)
     budget = getattr(a, "budget", None)
     if budget is not None and budget <= 0:
@@ -3985,6 +4654,8 @@ _HUMAN_VERBS = {
     "transcript": "--transcript",
     "tail": "--tail",
     "preview": "--preview",
+    "chunk": "--chunk",
+    "chunks": "--chunks",
     "json": "--json",
     "jsonl": "--jsonl",
     "md": "--md",
@@ -4357,9 +5028,9 @@ def _show_harnesses():
 def _resolve_session(tool, sid, load=True):
     """Auto-detect harness for sid if tool is 'all' or sid is not found in specified tool.
 
-    load=False resolves the id WITHOUT loading the session -- needed by --path,
-    which must still work for a session the size gate refuses. Loading it there
-    would defeat the gate and re-create the OOM the gate exists to prevent.
+    Resolution goes through the session registry, so it costs no full load --
+    which is what lets `--tail`, `--path` and `--chunk` work on a session the
+    size gate refuses. load=False drops the last-resort load fallback too.
     """
     if not sid or not str(sid).strip():
         print("error: empty session id", file=sys.stderr)
@@ -4387,14 +5058,22 @@ def _resolve_session(tool, sid, load=True):
 
     pool = [tool] if (tool and tool != "all") else HARNESSES
 
-    # 1. Exact match across pool
+    # 1. Exact match across pool, from the session REGISTRY -- never by
+    #    loading. Resolving by loading meant every verb read (and inflated)
+    #    the whole session once to find out that it exists, then read it
+    #    again to render: `--tail 5` on a 34 MB session paid for two full
+    #    loads to print five rows.
     for h in pool:
-        if load:
+        if sid in set(_all_session_ids(h)):
+            return h, sid
+    if load:
+        # A harness whose ids come from file metadata (codex) can have a
+        # session the registry does not enumerate; fall back to a real load
+        # only then, so the common path stays registry-only.
+        for h in pool:
             rows, _ = _get_rows(h, sid)
             if rows:
                 return h, sid
-        elif sid in set(_all_session_ids(h)):
-            return h, sid
 
     # 2. Prefix match across pool
     hits = []
@@ -4436,6 +5115,8 @@ commands (human verbs):
   stm peek <id|last>           inspect session health, model, tokens, fidelity gaps
   stm cat <id|last>            read full session transcript (auto-paged in TTY)
   stm tail <id|last> [N]       last N rows of transcript
+  stm chunks <id|last> N       split a big session into N readable chunks
+  stm chunk <id|last> I/N      print chunk I of N (bounded read)
   stm preview <id|last> [N]    first N rows of transcript
   stm search <query>           instant FTS5 index search across sessions
   stm summary <id|last>        session shape, token footprint & tool usage (~1.5 KB)
@@ -4465,6 +5146,12 @@ harnesses:
     ap.add_argument("--search")
     ap.add_argument("--logs", type=int, metavar="N", help="agy: show N latest run log files")
     ap.add_argument("--tail", nargs="+", metavar=("ID","N"))
+    ap.add_argument("--chunks", nargs="+", metavar=("ID","N"),
+                    help="split a big session into N readable chunks and print the map")
+    ap.add_argument("--chunk", nargs="+", metavar=("ID","I/N"),
+                    help="print chunk I of N (see --chunks)")
+    ap.add_argument("--chunk-size", type=int, metavar="BYTES", dest="chunk_size",
+                    help="target raw bytes per chunk; lets --chunk take I instead of I/N")
     ap.add_argument("--transcript", nargs="+", metavar=("ID","N"))
     ap.add_argument("--preview", nargs="+", metavar=("ID","N"))
     ap.add_argument("--md")
@@ -4544,7 +5231,7 @@ harnesses:
     pager_actions = (
         a.list is not None or a.recent is not None or
         a.search or a.diff or a.summary or a.handoff or
-        a.tail or a.transcript or a.preview
+        a.tail or a.transcript or a.preview or a.chunk or a.chunks
     )
     pager_info = _start_pager() if pager_actions else None
     try:
@@ -4579,6 +5266,8 @@ harnesses:
         elif a.handoff:
             h, sid = _resolve_session(a.harness, a.handoff)
             _handoff(h, sid, a, filt)
+        elif a.chunks or a.chunk:
+            _do_chunks(a, filt)
         elif a.tail:
             h, sid = _resolve_session(a.harness, a.tail[0])
             _render(h, sid, "tail", a, filt)

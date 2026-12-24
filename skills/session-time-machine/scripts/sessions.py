@@ -2042,26 +2042,58 @@ def codex_search(term):
 # conversations/<id>.db with protobuf `step_payload` string-extraction +
 # gen_metadata model/tokens. Fidelity is reported explicitly; never fabricated.
 
-AGY_BRAIN = _env_path_first("STM_AGY_BRAIN", ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"])
-AGY_DIR = _env_path_first("STM_AGY_DIR", ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity/conversations"])
+def _env_path_all(var, defaults):
+    """All existing data roots: if $STM_<VAR> is set, return ONLY that single
+    root (keeps fixtures/tests isolated); otherwise return every existing path
+    in defaults, or [defaults[0]] when none exist yet.
+    """
+    v = os.environ.get(var)
+    if v:
+        return [os.path.expanduser(v)]
+    found = [os.path.expanduser(d) for d in defaults if os.path.exists(os.path.expanduser(d))]
+    return found if found else [os.path.expanduser(defaults[0])]
+
+AGY_BRAIN_ROOTS = _env_path_all("STM_AGY_BRAIN", ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"])
+AGY_DIR_ROOTS = _env_path_all("STM_AGY_DIR", ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity/conversations"])
+AGY_BRAIN = AGY_BRAIN_ROOTS[0]
+AGY_DIR = AGY_DIR_ROOTS[0]
 AGY_LOG = _env_path_first("STM_AGY_LOG", ["~/.gemini/antigravity-cli/log", "~/.gemini/antigravity/log"])
 
+def _agy_brain_dir(sid):
+    for root in AGY_BRAIN_ROOTS:
+        cand = os.path.join(root, sid)
+        if os.path.isdir(cand):
+            return cand
+    return os.path.join(AGY_BRAIN, sid)
+
+def _agy_db_path(sid):
+    fn = sid if sid.endswith(".db") else sid + ".db"
+    for root in AGY_DIR_ROOTS:
+        cand = os.path.join(root, fn)
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(AGY_DIR, fn)
+
 def _agy_brain_dirs():
-    """Conversation directories under AGY_BRAIN, skipping non-session folders
-    such as tempmediaStorage that Antigravity desktop creates inside brain/.
+    """Conversation directories across all AGY_BRAIN_ROOTS (CLI + desktop),
+    deduplicated by session id, skipping non-session folders such as
+    tempmediaStorage that Antigravity desktop creates inside brain/.
     """
+    seen = set()
     out = []
-    for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
-        if not os.path.isdir(bd):
-            continue
-        sid = os.path.basename(bd)
-        if sid == "tempmediaStorage":
-            continue
-        tp = os.path.join(bd, ".system_generated", "logs", "transcript_full.jsonl")
-        if (os.path.isfile(tp)
-                or os.path.isfile(os.path.join(bd, "settings.json"))
-                or os.path.isfile(os.path.join(AGY_DIR, sid + ".db"))):
-            out.append(bd)
+    for root in AGY_BRAIN_ROOTS:
+        for bd in glob.glob(os.path.join(root, "*")):
+            if not os.path.isdir(bd):
+                continue
+            sid = os.path.basename(bd)
+            if sid == "tempmediaStorage" or sid in seen:
+                continue
+            tp = os.path.join(bd, ".system_generated", "logs", "transcript_full.jsonl")
+            if (os.path.isfile(tp)
+                    or os.path.isfile(os.path.join(bd, "settings.json"))
+                    or os.path.isfile(_agy_db_path(sid))):
+                seen.add(sid)
+                out.append(bd)
     return out
 
 _AGY_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -2104,7 +2136,7 @@ def _agy_transcript(path):
     return out, unrec
 
 def _agy_settings_model(sid):
-    p = os.path.join(AGY_BRAIN, sid, "settings.json")
+    p = os.path.join(_agy_brain_dir(sid), "settings.json")
     try:
         return json.load(open(p)).get("model") or None
     except Exception:
@@ -2127,20 +2159,23 @@ def agy_list(n):
             with open(tp, encoding="utf-8", errors="replace") as f:
                 nsteps = sum(1 for ln in f if ln.strip())
         entries.append((mtime, sid, model, nsteps, "transcript"))
-    # DB-only fallback (no brain dir)
-    for dbp in glob.glob(os.path.join(AGY_DIR, "*.db")):
-        sid = os.path.basename(dbp)[:-3]
-        if os.path.isdir(os.path.join(AGY_BRAIN, sid)): continue
-        model = "?"; nsteps = 0
-        try:
-            db = ro(dbp)
-            nsteps = db.execute("select count(*) from steps").fetchone()[0]
-            gm = _agy_gen_meta(db)
-            if gm and gm[0]: model = gm[0]
-            db.close()
-        except Exception:
-            pass
-        entries.append((os.path.getmtime(dbp), sid, model, nsteps, "db"))
+    # DB-only fallback (no brain dir) across all AGY_DIR_ROOTS
+    seen_sids = {os.path.basename(bd) for bd in _agy_brain_dirs()}
+    for droot in AGY_DIR_ROOTS:
+        for dbp in glob.glob(os.path.join(droot, "*.db")):
+            sid = os.path.basename(dbp)[:-3]
+            if sid in seen_sids or os.path.isdir(_agy_brain_dir(sid)): continue
+            seen_sids.add(sid)
+            model = "?"; nsteps = 0
+            try:
+                db = ro(dbp)
+                nsteps = db.execute("select count(*) from steps").fetchone()[0]
+                gm = _agy_gen_meta(db)
+                if gm and gm[0]: model = gm[0]
+                db.close()
+            except Exception:
+                pass
+            entries.append((os.path.getmtime(dbp), sid, model, nsteps, "db"))
     entries.sort(key=lambda x: -x[0])
     print(f"## agy conversations ({len(entries)} found) | "
           f"brain transcript_full.jsonl is primary; sqlite db is fallback")
@@ -2317,7 +2352,7 @@ def _agy_rows_from_transcript(sid, steps, unrec, tp):
     # missing, which silently dropped usage for every session that had a
     # settings.json -- the common case.)
     try:
-        db = ro(os.path.join(AGY_DIR, sid + ".db"))
+        db = ro(_agy_db_path(sid))
         gm = _agy_gen_meta(db); db.close()
         if gm:
             if not model:
@@ -2432,7 +2467,7 @@ def _agy_rows_from_transcript(sid, steps, unrec, tp):
 
 def _agy_rows_from_db(sid):
     """DB-only fallback (no brain transcript): protobuf string-extraction + gen_metadata."""
-    p = os.path.join(AGY_DIR, sid if sid.endswith(".db") else sid + ".db")
+    p = _agy_db_path(sid)
     if not os.path.isfile(p):
         return [], {"source": sid, "harness": "agy",
                     "note": "NOT FOUND (no brain transcript or *.db for this id)"}
@@ -2484,7 +2519,7 @@ def _agy_rows_from_db(sid):
     return rows, info
 
 def _agy_rows(sid):
-    tp = os.path.join(AGY_BRAIN, sid, ".system_generated", "logs", "transcript_full.jsonl")
+    tp = os.path.join(_agy_brain_dir(sid), ".system_generated", "logs", "transcript_full.jsonl")
     res = _agy_transcript(tp)
     if res is not None:
         return _agy_rows_from_transcript(sid, res[0], res[1], tp)
@@ -3257,11 +3292,11 @@ def _session_size(tool, sid):
                 return os.path.getsize(f)
             return None
         if tool == "agy":
-            tp = os.path.join(AGY_BRAIN, sid, ".system_generated", "logs",
+            tp = os.path.join(_agy_brain_dir(sid), ".system_generated", "logs",
                               "transcript_full.jsonl")
             if os.path.isfile(tp):
                 return os.path.getsize(tp)
-            dbp = os.path.join(AGY_DIR, sid + ".db")
+            dbp = _agy_db_path(sid)
             if os.path.isfile(dbp):
                 return os.path.getsize(dbp)
             return None
@@ -5446,11 +5481,11 @@ def _session_path(tool, sid):
         f = _codex_file(resolved_sid)
         path = f or os.path.expanduser(CODEX_SESSION_DIR)
     elif h == "agy":
-        tp = os.path.join(AGY_BRAIN, resolved_sid, ".system_generated", "logs", "transcript_full.jsonl")
+        tp = os.path.join(_agy_brain_dir(resolved_sid), ".system_generated", "logs", "transcript_full.jsonl")
         if os.path.isfile(tp):
             path = tp
         else:
-            p = os.path.join(AGY_DIR, resolved_sid + ".db")
+            p = _agy_db_path(resolved_sid)
             path = p if os.path.isfile(p) else tp
     elif h in ("omp", "pi"):
         _, p = omp_find_session(resolved_sid)

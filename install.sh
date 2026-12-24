@@ -19,6 +19,7 @@ AGENTS=(
   "cline|.cline/skills|$HOME/.cline/skills"
   "gemini-cli|.agents/skills|$HOME/.gemini/skills"
   "antigravity-cli|.agents/skills|$HOME/.gemini/antigravity-cli/skills"
+  "antigravity|.agents/skills|$HOME/.gemini/antigravity/skills"
   "cursor|.agents/skills|$HOME/.cursor/skills"
   "amp|.agents/skills|$HOME/.config/agents/skills"
   "universal|.agents/skills|$HOME/.config/agents/skills"
@@ -96,6 +97,7 @@ detect() {
     cline)           [ -d "$HOME/.cline" ] ;;
     gemini-cli)      [ -d "$HOME/.gemini" ] ;;
     antigravity-cli) [ -d "$HOME/.gemini/antigravity-cli" ] ;;
+    antigravity)     [ -d "$HOME/.gemini/antigravity" ] ;;
     cursor)          [ -d "$HOME/.cursor" ] ;;
     amp|universal)   [ -d "$HOME/.config/agents" ] ;;
     github-copilot)  [ -d "$HOME/.copilot" ] ;;

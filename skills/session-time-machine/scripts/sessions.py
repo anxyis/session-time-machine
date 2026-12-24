@@ -56,12 +56,27 @@ def _env_path(var, default):
         return os.path.expanduser(v)
     return os.path.expanduser(default)
 
+def _env_path_first(var, defaults):
+    """Data root with ordered fallbacks: $STM_<VAR> wins, else first existing
+    path in defaults, else defaults[0]. Lets Antigravity desktop
+    (~/.gemini/antigravity) work automatically alongside CLI installs
+    (~/.gemini/antigravity-cli) without changing Linux behavior.
+    """
+    v = os.environ.get(var)
+    if v:
+        return os.path.expanduser(v)
+    for d in defaults:
+        p = os.path.expanduser(d)
+        if os.path.exists(p):
+            return p
+    return os.path.expanduser(defaults[0])
+
 HB = _env_path("STM_HERMES_DB", "~/.hermes/state.db")
 ODB = _env_path("STM_OPENCODE_DB", "~/.local/share/opencode/opencode.db")
 CLINEDB = _env_path("STM_CLINE_DB", "~/.cline/data/db/sessions.db")
 CLINE_SESSION_DIR = os.path.expanduser("~/.cline/data/sessions")
 CODEX_SESSION_DIR = _env_path("STM_CODEX_DIR", "~/.codex/sessions")
-AGY_DIR = _env_path("STM_AGY_DIR", "~/.gemini/antigravity-cli/conversations")
+AGY_DIR = _env_path_first("STM_AGY_DIR", ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity/conversations"])
 
 HARNESSES = ["hermes", "opencode", "cline", "codex", "agy", "omp", "pi"]
 
@@ -1862,9 +1877,27 @@ def codex_search(term):
 # conversations/<id>.db with protobuf `step_payload` string-extraction +
 # gen_metadata model/tokens. Fidelity is reported explicitly; never fabricated.
 
-AGY_BRAIN = _env_path("STM_AGY_BRAIN", "~/.gemini/antigravity-cli/brain")
-AGY_DIR = _env_path("STM_AGY_DIR", "~/.gemini/antigravity-cli/conversations")
-AGY_LOG = os.path.expanduser("~/.gemini/antigravity-cli/log")
+AGY_BRAIN = _env_path_first("STM_AGY_BRAIN", ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"])
+AGY_DIR = _env_path_first("STM_AGY_DIR", ["~/.gemini/antigravity-cli/conversations", "~/.gemini/antigravity/conversations"])
+AGY_LOG = _env_path_first("STM_AGY_LOG", ["~/.gemini/antigravity-cli/log", "~/.gemini/antigravity/log"])
+
+def _agy_brain_dirs():
+    """Conversation directories under AGY_BRAIN, skipping non-session folders
+    such as tempmediaStorage that Antigravity desktop creates inside brain/.
+    """
+    out = []
+    for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
+        if not os.path.isdir(bd):
+            continue
+        sid = os.path.basename(bd)
+        if sid == "tempmediaStorage":
+            continue
+        tp = os.path.join(bd, ".system_generated", "logs", "transcript_full.jsonl")
+        if (os.path.isfile(tp)
+                or os.path.isfile(os.path.join(bd, "settings.json"))
+                or os.path.isfile(os.path.join(AGY_DIR, sid + ".db"))):
+            out.append(bd)
+    return out
 
 _AGY_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 _AGY_META = re.compile(r"<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?(</\1>)", re.S)
@@ -1919,8 +1952,7 @@ def _agy_user_prompt(content):
 
 def agy_list(n):
     entries = []
-    for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
-        if not os.path.isdir(bd): continue
+    for bd in _agy_brain_dirs():
         sid = os.path.basename(bd)
         tp = os.path.join(bd, ".system_generated", "logs", "transcript_full.jsonl")
         mtime = os.path.getmtime(tp) if os.path.isfile(tp) else os.path.getmtime(bd)
@@ -1953,7 +1985,7 @@ def agy_list(n):
 
 def agy_search(term):
     """Full-text search across every brain transcript_full.jsonl (no longer protobuf-blind)."""
-    brains = [bd for bd in glob.glob(os.path.join(AGY_BRAIN, "*")) if os.path.isdir(bd)]
+    brains = _agy_brain_dirs()
     print(f"## agy search {term!r} ({len(brains)} sessions scanned)")
     hits = 0
     low = term.lower()
@@ -4513,9 +4545,8 @@ def _all_session_ids(harness):
                     continue
                 ids.append(sid or os.path.basename(f))
         elif harness == "agy":
-            for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
-                if os.path.isdir(bd):
-                    ids.append(os.path.basename(bd))
+            for bd in _agy_brain_dirs():
+                ids.append(os.path.basename(bd))
         elif harness in ("omp", "pi"):
             for _mt, sid, _path, h, _sz, _slug in omp_list_sessions(harness, None):
                 ids.append(sid)
@@ -4688,8 +4719,8 @@ def _changed_sessions(stamp):
 
     # ---- agy: one directory per conversation under the brain root
     try:
-        for bd in glob.glob(os.path.join(AGY_BRAIN, "*")):
-            if os.path.isdir(bd) and os.path.getmtime(bd) > at:
+        for bd in _agy_brain_dirs():
+            if os.path.getmtime(bd) > at:
                 out.add(("agy", os.path.basename(bd)))
     except OSError:
         return None
@@ -5191,7 +5222,7 @@ def _get_latest_session(harness):
                                 pass
                 return (cands[0][0], sid or os.path.basename(cands[0][1]), "codex")
         elif harness == "agy":
-            dirs = [d for d in glob.glob(os.path.join(AGY_BRAIN, "*")) if os.path.isdir(d)]
+            dirs = _agy_brain_dirs()
             if dirs:
                 dirs.sort(key=os.path.getmtime, reverse=True)
                 return (os.path.getmtime(dirs[0]), os.path.basename(dirs[0]), "agy")

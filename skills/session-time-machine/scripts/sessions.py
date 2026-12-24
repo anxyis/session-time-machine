@@ -1010,18 +1010,44 @@ def _infer_provider(m):
     if m.startswith("gemini"): return "google"
     return None
 
-def _oc_modelstr(m):
-    """session.model is JSON like {"id":"big-pickle","providerID":"opencode"} -> readable."""
-    if not m: return "?"
-    if isinstance(m, str) and m.strip().startswith("{"):
+def _oc_model_parts(m):
+    """Return (model_id, provider_id) from opencode JSON model string or dict."""
+    if not m: return "?", None
+    o = None
+    if isinstance(m, dict):
+        o = m
+    elif isinstance(m, str) and m.strip().startswith("{"):
         try:
             o = json.loads(m)
-            mid = o.get("id") or o.get("name") or o.get("model") or "?"
-            prov = o.get("providerID") or o.get("provider") or ""
-            return f"{mid} ({prov})" if prov else str(mid)
         except Exception:
-            pass
-    return str(m)
+            o = None
+    if isinstance(o, dict):
+        mid = o.get("id") or o.get("name") or o.get("model") or "?"
+        prov = o.get("providerID") or o.get("provider") or None
+        return str(mid), (str(prov) if prov else None)
+    return str(m), None
+
+def _oc_modelstr(m):
+    """session.model is JSON like {"id":"big-pickle","providerID":"opencode"} -> readable."""
+    mid, prov = _oc_model_parts(m)
+    return f"{mid} ({prov})" if prov else mid
+
+def _oc_errtext(err):
+    """Format an opencode v2 error (dict, JSON string, or plain string) cleanly."""
+    if err is None: return ""
+    o = err
+    if isinstance(err, str) and err.strip().startswith("{"):
+        try:
+            o = json.loads(err)
+        except Exception:
+            o = err
+    if isinstance(o, dict):
+        msg = o.get("message") or o.get("error") or json.dumps(o, ensure_ascii=False)
+        et = o.get("type")
+        if et and et != "unknown" and not str(msg).startswith(str(et)):
+            return f"[{et}] {msg}"
+        return str(msg)
+    return str(o)
 
 def _oc_tables(db):
     """Which opencode schemas exist in this db."""
@@ -1087,10 +1113,10 @@ def opencode_list(n):
     print(f"## opencode sessions ({len(shown)} shown) | newest first | model|provider inferred")
     for sid, ts, title, model_raw, schema in shown:
         when = ist((ts or 0)/1000.0) if isinstance(ts, (int, float)) else "?"
-        model = _oc_modelstr(model_raw)
-        prov = _infer_provider(model)
+        mid, mprov = _oc_model_parts(model_raw)
+        prov = mprov or _infer_provider(mid)
         tag = "" if schema == "v1" else " [v2]"
-        print(f"{sid} | opencode | {when} | {clip(model,20)} via {clip(prov or '?',8)} | {clip(title or '-',40)} | @session:opencode/{sid}{tag}")
+        print(f"{sid} | opencode | {when} | {clip(mid,24)} via {clip(prov or '?',10)} | {clip(title or '-',40)} | @session:opencode/{sid}{tag}")
 
 def opencode_search(term):
     db = ro(ODB)
@@ -1098,6 +1124,7 @@ def opencode_search(term):
     models = {sid: model for sid, _ts, _ti, model, _s in _oc_session_rows(db)}
     pat = "%" + term.replace("%", r"\%").replace("_", r"\_") + "%"
     found = False
+    seen = set()
     if t["v1"] and t["v1msg"] and t["v1part"]:
         res = db.execute("select s.id, m.time_created, p.data from part p "
                          "join session s on s.id=p.session_id join message m on m.id=p.message_id "
@@ -1109,23 +1136,64 @@ def opencode_search(term):
             print(f"{sid} | {_oc_modelstr(models.get(sid))} | {ist((ts or 0)/1000.0)} | {snippet}")
             found = True
     if t["v2"] and t["v2msg"]:
-        # v2 keeps the whole message (role + parts) inline in session_message.data
-        res2 = db.execute("select session_id, time_created, data from session_message "
-                          "where data like ? escape '\\' "
-                          "order by time_created desc limit 12", (pat,)).fetchall()
-        for sid, ts, data in res2:
+        # v2 keeps user/inline messages in session_message.data and (opencode 2.x)
+        # assistant/tool/reasoning parts in session_part.data. Search both.
+        hits = []
+        for sid, mid, ts, data in db.execute(
+                "select session_id, id, time_created, data from session_message "
+                "where data like ? escape '\\' "
+                "order by time_created desc limit 24", (pat,)):
             try: md = json.loads(data or "{}")
             except Exception: md = {}
             snippet = ""
             if isinstance(md.get("text"), str) and md.get("text").strip():
                 snippet = clip(md["text"], 110)
+            elif isinstance(md.get("summary"), str) and md.get("summary").strip():
+                snippet = clip(md["summary"], 110)
             else:
                 for p in (md.get("content") or []):
                     if isinstance(p, dict) and p.get("type") == "text" and p.get("text"):
                         snippet = clip(p["text"], 110); break
-            if snippet:
-                print(f"{sid} | {_oc_modelstr(models.get(sid))} | {ist((ts or 0)/1000.0)} | {snippet}")
-                found = True
+            if snippet and (sid, mid) not in seen:
+                seen.add((sid, mid))
+                hits.append((ts or 0, sid, snippet))
+        if t["v2part"]:
+            for sid, mid, pt, ts, data in db.execute(
+                    "select session_id, message_id, type, time_created, data from session_part "
+                    "where data like ? escape '\\' "
+                    "order by time_created desc limit 24", (pat,)):
+                try: p = json.loads(data or "{}")
+                except Exception: p = {}
+                snippet = ""
+                if pt in ("text", "reasoning") and isinstance(p.get("text"), str):
+                    snippet = clip(p["text"], 110)
+                elif pt == "tool":
+                    st = p.get("state") or {}
+                    nm = p.get("name") or p.get("tool") or "?"
+                    low = term.lower()
+                    body = ""
+                    blocks = st.get("content")
+                    if isinstance(blocks, list):
+                        body = "".join(b.get("text","") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+                    elif isinstance(blocks, str):
+                        body = blocks
+                    err = _oc_errtext(st.get("error"))
+                    inp = json.dumps(st.get("input"), ensure_ascii=False) if st.get("input") is not None else ""
+                    for cand in (body, err, inp):
+                        idx = cand.lower().find(low)
+                        if idx >= 0:
+                            start = max(0, idx - 30)
+                            snippet = f"[{nm}] " + clip(cand[start:start + 130], 100)
+                            break
+                    if not snippet and (body or err):
+                        snippet = f"[{nm}] " + clip(body or err, 100)
+                if snippet and (sid, mid, pt) not in seen:
+                    seen.add((sid, mid, pt))
+                    hits.append((ts or 0, sid, snippet))
+        hits.sort(key=lambda x: -x[0])
+        for ts, sid, snippet in hits[:12]:
+            print(f"{sid} | {_oc_modelstr(models.get(sid))} | {ist(ts/1000.0)} | {snippet}")
+            found = True
     if not found: print("(no matches)", file=sys.stderr)
 
 def _oc_model_for(db, sid, schema):
@@ -1150,15 +1218,73 @@ def _oc_v2_plist(md):
     return []
 
 
-def _oc_v2_part_fill(db, mid):
-    """Parts for a message that kept none inline (forward-compat: a future
-    opencode may move parts to session_part). Empty list on any problem."""
+def _oc_v2_part_fill(db, sid, mid):
+    """Parts for a message stored in session_part (opencode 2.x). Uses the
+    (session_id, message_id, ordinal) composite index instead of scanning
+    the whole table per message."""
     try:
-        return [json.loads(d) for (d,) in db.execute(
-            "select data from session_part where message_id=? order by ordinal asc",
-            (mid,))]
+        out = []
+        for cid, d in db.execute(
+                "select call_id, data from session_part "
+                "where session_id=? and message_id=? order by ordinal asc",
+                (sid, mid)):
+            p = json.loads(d)
+            if isinstance(p, dict):
+                if cid and not p.get("callID") and not p.get("id"):
+                    p["callID"] = cid
+                out.append(p)
+        return out
     except Exception:
         return []
+
+
+def _oc_v2_msg_model(md, fallback_model, fallback_provider):
+    """Extract per-message (model, provider) from opencode v2 message data."""
+    m = md.get("model")
+    if m:
+        mid, mprov = _oc_model_parts(m)
+        return mid, (mprov or _infer_provider(mid) or fallback_provider)
+    return fallback_model, fallback_provider
+
+
+def _oc_v2_special_rows(sid, seq, mtype, md, ts, model, provider):
+    """Handle opencode v2 non-content message types (idle, model-switched,
+    compaction). Returns (rows, seq) or None to fall through to normal part
+    expansion."""
+    epoch = (ts or 0) / 1000.0
+    tstr = ist(epoch)
+    if mtype == "idle":
+        outcome = md.get("outcome") or ""
+        err = md.get("error")
+        if outcome == "failed" or err:
+            txt = _oc_errtext(err) or f"session idle: {outcome or 'failed'}"
+            return [row("opencode", sid, seq, "system", tstr, "error", content=txt,
+                        is_error=True, model=model, provider=provider, epoch=epoch,
+                        sub=f"idle: {outcome or 'failed'}")], seq + 1
+        if outcome == "interrupted":
+            return [row("opencode", sid, seq, "system", tstr, "lifecycle",
+                        content="session interrupted", model=model, provider=provider,
+                        epoch=epoch, sub="idle: interrupted")], seq + 1
+        return [], seq
+    if mtype == "model-switched":
+        new_m = _oc_modelstr(md.get("model"))
+        return [row("opencode", sid, seq, "system", tstr, "lifecycle",
+                    content=f"model switched to {new_m}", model=new_m,
+                    provider=_oc_model_parts(md.get("model"))[1] or provider,
+                    epoch=epoch, sub=f"model-switched: {new_m}")], seq + 1
+    if mtype == "compaction":
+        status = md.get("status") or ""
+        summary = (md.get("summary") or "").strip()
+        err = md.get("error")
+        if status == "failed" or err:
+            txt = _oc_errtext(err) or summary or "compaction failed"
+            return [row("opencode", sid, seq, "system", tstr, "error", content=txt,
+                        is_error=True, model=model, provider=provider, epoch=epoch,
+                        sub=f"compaction: {status or 'failed'}")], seq + 1
+        return [row("opencode", sid, seq, "system", tstr, "lifecycle",
+                    content=summary or None, model=model, provider=provider,
+                    epoch=epoch, sub=f"compaction ({md.get('reason') or status or 'auto'})")], seq + 1
+    return None
 
 
 def _oc_part_rows(sid, seq, role, ts, epoch, plist, model, provider, skipped):
@@ -1187,12 +1313,13 @@ def _oc_part_rows(sid, seq, role, ts, epoch, plist, model, provider, skipped):
         elif pt == "tool":
             st = p.get("state") or {}
             # v1 part: tool=<name>, state.output=<text>.  v2 part (opencode >=1.19):
-            # name=<name>, state.content=[{type:text,text:...}] blocks.
+            # name=<name>, state.content=[{type:text,text:...}] blocks; errors in state.error.
             nm = p.get("tool") or p.get("name") or "?"
+            cid = p.get("callID") or p.get("id")
             is_err = st.get("status") in ("error", "failed", "cancelled")
             out.append(row("opencode", sid, seq, role, tstr, "tool_call", content=_verbatim(st.get("input")),
                            tool_names=[nm],
-                           tool_call_id=p.get("callID") or p.get("id"), is_error=is_err, model=model,
+                           tool_call_id=cid, is_error=is_err, model=model,
                            provider=provider, epoch=epoch,
                            sub=f"tool_call: {nm} | status={st.get('status','?')}")); seq += 1
             outv = st.get("output")
@@ -1205,8 +1332,11 @@ def _oc_part_rows(sid, seq, role, ts, epoch, plist, model, provider, skipped):
                     if texts: outv = "".join(texts)
                 elif isinstance(blocks, str):
                     outv = blocks
+            if not outv and st.get("error"):
+                outv = _oc_errtext(st.get("error"))
             if outv:
                 out.append(row("opencode", sid, seq, "tool", tstr, "tool_output", content=str(outv),
+                               tool_names=[nm], tool_call_id=cid, is_error=is_err,
                                model=model, provider=provider, epoch=epoch)); seq += 1
         elif pt == "patch":
             out.append(row("opencode", sid, seq, role, tstr, "attachment", model=model, provider=provider,
@@ -1252,9 +1382,12 @@ def _oc_iter(sid, info=None):
                 f"{v} {k} parts skipped (no conversational text)")
 
     if schema == "v2" and t["v2msg"]:
-        # opencode >= 1.19: registry = session_v2, messages = session_message, and every
-        # message carries its role + its parts INLINE in data.content.
+        # opencode >= 1.19: registry = session_v2, messages = session_message,
+        # parts either inline in data.content or (2.x) in session_part indexed
+        # by (session_id, message_id, ordinal).
         model = _oc_model_for(db, sid, "v2")
+        sess_mid, sess_prov = _oc_model_parts(model)
+        sess_prov = sess_prov or _infer_provider(sess_mid)
         # iterate the cursor: fetchall() held every raw blob in one list on top
         # of the parsed parts -- a second full copy of the session for nothing.
         for mid, mtype, mseq, ts, mdata in db.execute(
@@ -1263,12 +1396,20 @@ def _oc_iter(sid, info=None):
             try: md = json.loads(mdata or "{}")
             except Exception: md = {}
             del mdata
+            mm, mp = _oc_v2_msg_model(md, model, sess_prov)
+            spec = _oc_v2_special_rows(sid, seq, mtype, md, ts, mm, mp)
+            if spec is not None:
+                rr, seq = spec
+                for r in rr:
+                    emitted += 1
+                    yield r
+                continue
             role = mtype if mtype in ("user","assistant","system") else (md.get("role") or mtype or "?")
             plist = _oc_v2_plist(md)
             if not plist and t["v2part"]:
-                plist = _oc_v2_part_fill(db, mid)
+                plist = _oc_v2_part_fill(db, sid, mid)
             rr, seq = _oc_part_rows(sid, seq, role, ts, (ts or 0) / 1000.0, plist,
-                                    model, _infer_provider(model), skipped)
+                                    mm, mp, skipped)
             for r in rr:
                 emitted += 1
                 yield r
@@ -1278,7 +1419,7 @@ def _oc_iter(sid, info=None):
             finish()
             info["note"] = "NOT FOUND (no messages)"
             return
-    if emitted == 0:
+    if emitted == 0 and t["v1msg"]:
         # v1: message = metadata row, part = one content row
         v1rows = db.execute("SELECT id, time_created, data FROM message WHERE session_id=? "
                             "ORDER BY time_created ASC", (sid,)).fetchall()
@@ -1301,7 +1442,10 @@ def _oc_iter(sid, info=None):
             rr, seq = _oc_part_rows(sid, seq, md.get("role", "?"), ts, (ts or 0) / 1000.0,
                                     parts.get(mid, []), model, _infer_provider(model), skipped)
             for r in rr:
+                emitted += 1
                 yield r
+    if emitted == 0:
+        info.setdefault("note", "NOT FOUND (no messages)")
     finish()
 
 
@@ -1328,18 +1472,23 @@ def _oc_window(sid, offset=0, limit=None, want=None):
     if schema != "v2" or not t["v2msg"]:
         return None
     model = _oc_model_for(db, sid, "v2")
-    provider = _infer_provider(model)
+    sess_mid, sess_prov = _oc_model_parts(model)
+    provider = sess_prov or _infer_provider(sess_mid)
     skipped = collections.defaultdict(int)
 
     def expand(mid, mtype, ts, mdata, seq):
         try: md = json.loads(mdata or "{}")
         except Exception: md = {}
+        mm, mp = _oc_v2_msg_model(md, model, provider)
+        spec = _oc_v2_special_rows(sid, seq, mtype, md, ts, mm, mp)
+        if spec is not None:
+            return spec
         role = mtype if mtype in ("user","assistant","system") else (md.get("role") or mtype or "?")
         plist = _oc_v2_plist(md)
         if not plist and t["v2part"]:
-            plist = _oc_v2_part_fill(db, mid)
+            plist = _oc_v2_part_fill(db, sid, mid)
         return _oc_part_rows(sid, seq, role, ts, (ts or 0) / 1000.0, plist,
-                             model, provider, skipped)
+                             mm, mp, skipped)
 
     out = []
     if want is not None:
@@ -1393,17 +1542,27 @@ def _oc_window(sid, offset=0, limit=None, want=None):
 def _oc_chunk_index(sid):
     """(seq, time_created, raw bytes) for every v2 message, in order.
 
-    One indexed pass over the message rows's LENGTH() -- no JSON is parsed and
-    no content is materialized, so this is the cheap way to learn the shape of
-    a session that is too big to load.
+    Includes both session_message.data and any session_part rows for the
+    message (opencode 2.x stores 75%+ of session bytes in session_part).
+    One indexed pass over LENGTH() -- no JSON is parsed and no content is
+    materialized.
     """
     db = ro(ODB)
     t = _oc_tables(db)
     if _oc_schema_of(db, sid) != "v2" or not t["v2msg"]:
         return None
-    return db.execute(
-        "select seq, time_created, length(data) from session_message "
-        "where session_id=? order by seq asc, time_created asc", (sid,)).fetchall()
+    part_bytes = {}
+    if t["v2part"]:
+        for mid, nb in db.execute(
+                "select message_id, sum(length(data)) from session_part "
+                "where session_id=? group by message_id", (sid,)):
+            part_bytes[mid] = nb or 0
+    return [
+        (seq, ts, (nb or 0) + part_bytes.get(mid, 0))
+        for mid, seq, ts, nb in db.execute(
+            "select id, seq, time_created, length(data) from session_message "
+            "where session_id=? order by seq asc, time_created asc", (sid,))
+    ]
 
 
 # ---------- CLINE adapter ----------
@@ -1716,7 +1875,10 @@ def codex_list(n):
                 if (o.get("payload") or {}).get("type") == "custom_tool_call": tool_calls += 1
             elif t in ("turn_context", "world_state"):
                 pl = o.get("payload") or {}
-                model = model or pl.get("model") or pl.get("current_model") or (pl.get("state") or {}).get("model")
+                raw_m = pl.get("model") or pl.get("current_model") or (pl.get("state") or {}).get("model")
+                if isinstance(raw_m, dict):
+                    raw_m = raw_m.get("model") or raw_m.get("name") or raw_m.get("id")
+                model = model or raw_m
         sid = sid or os.path.basename(f)
         print(f"{sid} | codex | {ist_any(started)} | {clip(provider or 'openai',12)} "
               f"| model:{clip(model or 'unknown',16)} | items~{nitems} tools~{tool_calls} | "
@@ -1745,7 +1907,10 @@ def _codex_rows(sid):
         epoch = to_epoch(o.get("timestamp"))
         ts = ist(epoch) if epoch is not None else "?"
         if t in ("world_state", "turn_context"):
-            model = model or pl.get("model") or pl.get("current_model") or (pl.get("state") or {}).get("model")
+            raw_m = pl.get("model") or pl.get("current_model") or (pl.get("state") or {}).get("model")
+            if isinstance(raw_m, dict):
+                raw_m = raw_m.get("model") or raw_m.get("name") or raw_m.get("id")
+            model = model or raw_m
             # lifecycle/config rows: emitted so --include-lifecycle can show them, stripped by default
             rows.append(row("codex", sid, seq, "meta", ts, "lifecycle",
                             content=clip(json.dumps(pl)[:200], 200), epoch=epoch)); seq += 1
@@ -2704,7 +2869,7 @@ def _omp_rows_for(path, sid, harness):
                           ts=ts, epoch=ep, sub="session header"))
 
         elif etype in ("model_change", "model_usage", "thinking_level_change",
-                       "service_tier_change"):
+                       "service_tier_change", "context_edit"):
             seq += 1
             rows.append(R("system", "lifecycle", content=None, ts=ts, epoch=ep,
                           sub=etype))
@@ -3058,15 +3223,21 @@ def _session_size(tool, sid):
             db = ro(ODB)
             t = _oc_tables(db)
             if _oc_schema_of(db, sid) == "v2" and t["v2msg"]:
-                # v2 keeps the whole message (role + parts) inline in one data blob
-                r = db.execute("select sum(length(data)) from session_message "
-                               "where session_id=?", (sid,)).fetchone()
-                return r[0]
+                # Include session_part bytes (opencode 2.x stores most content there).
+                m_sz = db.execute("select coalesce(sum(length(data)), 0) from session_message "
+                                  "where session_id=?", (sid,)).fetchone()[0]
+                p_sz = 0
+                if t["v2part"]:
+                    p_sz = db.execute("select coalesce(sum(length(data)), 0) from session_part "
+                                      "where session_id=?", (sid,)).fetchone()[0]
+                return m_sz + p_sz
+            if not t["v1msg"]:
+                return None
             r = db.execute(
-                "select (select sum(length(p.data)) from part p"
+                "select (select coalesce(sum(length(p.data)), 0) from part p"
                 "         join message m on m.id = p.message_id"
                 "         where m.session_id = ?)"
-                "      + (select sum(length(data)) from message"
+                "      + (select coalesce(sum(length(data)), 0) from message"
                 "         where session_id = ?)", (sid, sid)).fetchone()
             return r[0]
         if tool == "cline":
@@ -5366,9 +5537,13 @@ def _resolve_session(tool, sid, load=True):
     if load:
         # A harness whose ids come from file metadata (codex) can have a
         # session the registry does not enumerate; fall back to a real load
-        # only then, so the common path stays registry-only.
+        # only then, so the common path stays registry-only. Skip harnesses
+        # that are not installed on this machine (e.g. missing cline db).
         for h in pool:
-            rows, _ = _get_rows(h, sid)
+            try:
+                rows, _ = _get_rows(h, sid)
+            except (FileNotFoundError, sqlite3.OperationalError):
+                continue
             if rows:
                 return h, sid
 

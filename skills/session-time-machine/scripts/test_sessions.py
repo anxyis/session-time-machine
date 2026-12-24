@@ -372,13 +372,19 @@ def main():
               f"tool_output={len(to)} tool_call={ncall}")
     # omp / pi (oh-my-pi + pi share the session format)
     for harness in ("omp", "pi"):
-        o = jget(harness, first_sid(harness)[0] or "")
+        # Pick a recent session that actually contains tool calls + thinking
+        # (a 1-message stub like "exit" has nothing for pairing assertions).
+        _psid = first_sid(harness, need_tools=True)[0] or first_sid(harness)[0] or ""
+        o = jget(harness, _psid)
         if not o.get("messages"):
             skip(f"{harness} (no sessions on this box)", "not installed")
             continue
         om = o["messages"]
         otool = [x for x in om if x["kind"] == "tool_output"]
         ocall = [x for x in om if x["kind"] == "tool_call"]
+        if not ocall and not otool:
+            skip(f"{harness} tool/thinking checks", "no recent session with tool calls")
+            continue
         check(f"{harness} tool_output rows use role=tool",
               bool(otool) and all(x["role"] == "tool" for x in otool),
               str(Counter(x["role"] for x in otool)))
@@ -1710,10 +1716,18 @@ def main():
     for _h2 in ("opencode", "hermes"):
         _sid2 = next((s for h, s, t in _cnt_cases if h == _h2 and t >= 4), None)
         if not _sid2:
-            # the smallest session may be a stub; a window bug needs a
-            # session with more rows than the window asks for
-            try: _sid2 = sessions._get_latest_session(_h2)[1]
-            except Exception: _sid2 = None
+            # the smallest session may be a stub and the newest may be empty;
+            # pick the first session with >= 4 rows so windowing is actually tested.
+            for _cand in sessions._all_session_ids(_h2)[:30]:
+                try:
+                    _n = (len(sessions._oc_chunk_index(_cand) or [])
+                          if _h2 == "opencode" else
+                          len(sessions._hermes_chunk_index(_cand) or []))
+                    if _n >= 4:
+                        _sid2 = _cand
+                        break
+                except Exception:
+                    continue
         if not _sid2:
             continue
         _tr2 = run_c(_h2, "--transcript", _sid2, "2")
